@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - name: Clippy (Windows)
+        run: cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+      - name: Run unit tests (Windows)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=/DEFAULTLIB:libcmt.lib -C link-arg=/NODEFAULTLIB:msvcrt.lib"
+        run: cargo test --target x86_64-pc-windows-msvc
+      - name: Build single-file static Windows release binary
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=/DEFAULTLIB:libcmt.lib -C link-arg=/NODEFAULTLIB:msvcrt.lib"
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Smoke check doctor
+        shell: pwsh
+        run: .\target\x86_64-pc-windows-msvc\release\rime-voice.exe doctor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rime-voice-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/rime-voice.exe
