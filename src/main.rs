@@ -12,6 +12,7 @@ use rime_voice::model_download::download_sensevoice_model;
 use rime_voice::platform;
 use rime_voice::polish::polish_text;
 use rime_voice::postprocess::HotwordReplacer;
+use rime_voice::remote::KeyboardDeviceKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -188,11 +189,40 @@ fn run_doctor(config_path: &Path) -> Result<(), String> {
         replacer.hint_count()
     );
     println!(
-        "触发热键     : {}（Esc 取消：{}，防抖 {}ms）",
+        "触发热键     : {}（Esc 取消：{}，防抖 {}ms，远程隔离：{}）",
         cfg.hotkey.trigger.display_zh(),
         cfg.hotkey.cancel_with_escape,
-        cfg.hotkey.debounce_ms
+        cfg.hotkey.debounce_ms,
+        if cfg.hotkey.ignore_remote_input {
+            "开"
+        } else {
+            "关"
+        }
     );
+    if let Some((is_rdp, keyboards)) = platform::keyboard_diagnostics() {
+        let phys = keyboards
+            .iter()
+            .filter(|(_, k)| *k == KeyboardDeviceKind::Physical)
+            .count();
+        let virt = keyboards.len().saturating_sub(phys);
+        println!(
+            "会话与键盘   : {}（物理键盘 {} 个 / 虚拟或远程键盘 {} 个）",
+            if is_rdp {
+                "远程桌面会话 (RDP)"
+            } else {
+                "本机控制台会话"
+            },
+            phys,
+            virt
+        );
+        for (name, kind) in &keyboards {
+            let tag = match kind {
+                KeyboardDeviceKind::Physical => "物理",
+                KeyboardDeviceKind::VirtualOrRemote => "虚拟/远程",
+            };
+            println!("  - [{tag}] {name}");
+        }
+    }
     println!(
         "当前后端     : {} ({})",
         cfg.asr.active_backend.display_zh(),

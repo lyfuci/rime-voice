@@ -1,7 +1,19 @@
 #[cfg(windows)]
 pub mod windows;
 
+use crate::remote::KeyboardDeviceKind;
 use std::path::PathBuf;
+
+pub fn keyboard_diagnostics() -> Option<(bool, Vec<(String, KeyboardDeviceKind)>)> {
+    #[cfg(windows)]
+    {
+        Some(windows::hotkey_win::keyboard_diagnostics())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 pub fn list_input_devices() -> Vec<String> {
     #[cfg(windows)]

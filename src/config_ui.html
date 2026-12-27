@@ -261,6 +261,7 @@
       <label class="check"><input type="checkbox" id="ui_show_hud"> 显示浮动状态条</label>
       <label class="check"><input type="checkbox" id="ui_play_sound"> 播放提示音</label>
       <label class="check"><input type="checkbox" id="hotkey_cancel_esc"> 录音中按 Esc 取消</label>
+      <label class="check"><input type="checkbox" id="hotkey_ignore_remote"> 忽略远程/虚拟键盘输入（防止远控时双机同时触发）</label>
       <label class="check"><input type="checkbox" id="general_restore_clip"> 粘贴后还原原剪贴板内容</label>
     </div>
   </section>
@@ -574,6 +575,7 @@ function collectConfig() {
 
   cfg.hotkey.trigger = val("hotkey_trigger");
   cfg.hotkey.cancel_with_escape = checked("hotkey_cancel_esc");
+  cfg.hotkey.ignore_remote_input = checked("hotkey_ignore_remote");
   cfg.general.language = val("general_language");
   cfg.general.inject_mode = val("general_inject_mode");
   cfg.general.restore_clipboard = checked("general_restore_clip");
@@ -627,6 +629,7 @@ async function loadState() {
 
   setVal("hotkey_trigger", CURRENT_CFG.hotkey.trigger);
   setChecked("hotkey_cancel_esc", CURRENT_CFG.hotkey.cancel_with_escape);
+  setChecked("hotkey_ignore_remote", CURRENT_CFG.hotkey.ignore_remote_input !== false);
   setVal("general_language", CURRENT_CFG.general.language);
   setVal("general_inject_mode", CURRENT_CFG.general.inject_mode);
   setChecked("general_restore_clip", CURRENT_CFG.general.restore_clipboard);

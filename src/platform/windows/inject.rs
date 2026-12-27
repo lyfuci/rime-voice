@@ -1,12 +1,13 @@
 use crate::config::InjectMode;
+use crate::remote::{is_remote_client_exe, plan_injection, InjectionStrategy};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::copy_nonoverlapping;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -15,13 +16,17 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId, HWND_MESSAGE,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 struct ClipboardGuard;
@@ -74,6 +79,51 @@ enum ClipboardSnapshot {
     NonText,
 }
 
+struct ProcessHandleGuard(HANDLE);
+
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn foreground_is_remote_client() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return false;
+    }
+    let Ok(raw_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let handle = ProcessHandleGuard(raw_handle);
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    if !ok || len == 0 {
+        return false;
+    }
+    let exe = String::from_utf16_lossy(&buf[..len as usize]);
+    is_remote_client_exe(&exe)
+}
+
 pub fn inject_text(text: &str, mode: InjectMode, restore_clipboard: bool) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
@@ -81,23 +131,38 @@ pub fn inject_text(text: &str, mode: InjectMode, restore_clipboard: bool) -> Res
     wait_for_modifiers_released(Duration::from_millis(350));
 
     let utf16: Vec<u16> = text.encode_utf16().collect();
-    match mode {
-        InjectMode::SendInput => inject_via_send_input(&utf16),
-        InjectMode::Clipboard => inject_via_clipboard(text, restore_clipboard),
-        InjectMode::Auto => {
-            let prefer_direct = utf16.len() <= 12 && !text.contains('\n') && !text.contains('\r');
-            if prefer_direct {
-                return inject_via_send_input(&utf16);
-            }
-            // If user currently holds an image/screenshot/file in clipboard and wants clipboard preserved,
-            // inject via Unicode SendInput instead of wiping non-text clipboard contents.
-            if restore_clipboard && has_non_text_clipboard_data() && !text.contains('\n') {
-                return inject_via_send_input(&utf16);
-            }
-            if inject_via_clipboard(text, restore_clipboard).is_ok() {
-                Ok(())
-            } else {
+    let target_is_remote = foreground_is_remote_client();
+    let has_non_text = if restore_clipboard && !target_is_remote && mode == InjectMode::Auto {
+        has_non_text_clipboard_data()
+    } else {
+        false
+    };
+
+    match plan_injection(
+        mode,
+        text,
+        restore_clipboard,
+        has_non_text,
+        target_is_remote,
+    ) {
+        InjectionStrategy::DirectSendInput => inject_via_send_input(&utf16),
+        InjectionStrategy::ClipboardPaste {
+            exclude_from_monitors,
+            pre_paste_delay_ms,
+            restore_delay_ms,
+            allow_send_input_fallback,
+        } => {
+            let res = inject_via_clipboard(
+                text,
+                restore_clipboard,
+                exclude_from_monitors,
+                pre_paste_delay_ms,
+                restore_delay_ms,
+            );
+            if res.is_err() && allow_send_input_fallback {
                 inject_via_send_input(&utf16)
+            } else {
+                res
             }
         }
     }
@@ -178,7 +243,13 @@ fn has_non_text_clipboard_data() -> bool {
     }
 }
 
-fn inject_via_clipboard(text: &str, restore_clipboard: bool) -> Result<(), String> {
+fn inject_via_clipboard(
+    text: &str,
+    restore_clipboard: bool,
+    exclude_from_monitors: bool,
+    pre_paste_delay_ms: u64,
+    restore_delay_ms: u64,
+) -> Result<(), String> {
     let owner = TempOwnerWindow::create()?;
     let previous = if restore_clipboard {
         snapshot_clipboard_text(owner.0)
@@ -186,15 +257,15 @@ fn inject_via_clipboard(text: &str, restore_clipboard: bool) -> Result<(), Strin
         ClipboardSnapshot::Empty
     };
 
-    write_clipboard_text(owner.0, text, true)?;
-    thread::sleep(Duration::from_millis(20));
+    write_clipboard_text(owner.0, text, true, exclude_from_monitors)?;
+    thread::sleep(Duration::from_millis(pre_paste_delay_ms));
     let paste_res = send_ctrl_v();
 
     if let ClipboardSnapshot::Text(old_text) = previous {
-        // Wait for the foreground application to process WM_PASTE before restoring clipboard,
-        // and restore even if send_ctrl_v() reported an error.
-        thread::sleep(Duration::from_millis(180));
-        let _ = write_clipboard_text(owner.0, &old_text, false);
+        // Wait for the foreground application (or remote-desktop clipboard sync) to finish
+        // processing WM_PASTE before restoring clipboard, even if send_ctrl_v() reported an error.
+        thread::sleep(Duration::from_millis(restore_delay_ms));
+        let _ = write_clipboard_text(owner.0, &old_text, false, false);
     }
 
     paste_res
@@ -298,7 +369,12 @@ fn set_clipboard_dword_flag(format_name: &str, value: u32) {
     }
 }
 
-fn write_clipboard_text(owner: HWND, text: &str, mark_ephemeral: bool) -> Result<(), String> {
+fn write_clipboard_text(
+    owner: HWND,
+    text: &str,
+    mark_ephemeral: bool,
+    exclude_from_monitors: bool,
+) -> Result<(), String> {
     let _guard = open_clipboard_with_retry(owner)?;
     unsafe {
         EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
@@ -321,7 +397,11 @@ fn write_clipboard_text(owner: HWND, text: &str, mark_ephemeral: bool) -> Result
         }
         if mark_ephemeral {
             // Keep temporary dictation snippets out of Win+V Clipboard History & Cloud Clipboard.
-            set_clipboard_dword_flag("ExcludeClipboardContentFromMonitorProcessing", 0);
+            // Only exclude clipboard monitors for local apps — remote desktop clients rely on
+            // clipboard monitor notifications (`WM_CLIPBOARDUPDATE`) to sync text to the remote PC.
+            if exclude_from_monitors {
+                set_clipboard_dword_flag("ExcludeClipboardContentFromMonitorProcessing", 0);
+            }
             set_clipboard_dword_flag("CanIncludeInClipboardHistory", 0);
             set_clipboard_dword_flag("CanUploadToCloudClipboard", 0);
         }
