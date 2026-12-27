@@ -4,6 +4,7 @@ pub mod config;
 pub mod config_ui;
 pub mod hotkey;
 pub mod model_download;
+pub mod net;
 pub mod platform;
 pub mod polish;
 pub mod postprocess;

@@ -58,6 +58,17 @@ pub fn notify_running_daemon_reload() {
     }
 }
 
+pub fn show_startup_error(msg: &str) {
+    #[cfg(windows)]
+    {
+        windows::show_error_dialog("rime-voice 启动失败", msg);
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("错误：{msg}");
+    }
+}
+
 #[cfg(windows)]
 pub fn attach_parent_console_if_needed() {
     windows::attach_parent_console_if_needed();

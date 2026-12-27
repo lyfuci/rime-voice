@@ -1,12 +1,36 @@
-use reqwest::blocking::Client;
+use crate::net::build_http_client;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_HF_REPO: &str = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
 
-const MODEL_FILES: [(&str, u64); 2] = [("tokens.txt", 10_000), ("model.int8.onnx", 100_000_000)];
+// Actual sizes: tokens.txt = ~316 KB, model.int8.onnx = ~228 MB.
+const MODEL_FILES: [(&str, u64); 2] = [("tokens.txt", 200_000), ("model.int8.onnx", 100_000_000)];
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 pub fn resolve_hf_endpoint(override_endpoint: Option<&str>) -> String {
     if let Some(ep) = override_endpoint {
@@ -38,13 +62,6 @@ pub fn download_sensevoice_model(
         endpoints.push("https://huggingface.co".to_string());
     }
 
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(600))
-        .user_agent("rime-voice/0.1")
-        .build()
-        .map_err(|e| format!("创建下载客户端失败: {e}"))?;
-
     for (file_name, min_expected_bytes) in MODEL_FILES {
         let dest = target_dir.join(file_name);
         if !force && dest.is_file() {
@@ -65,6 +82,8 @@ pub fn download_sensevoice_model(
         for ep in &endpoints {
             let url = format!("{ep}/{DEFAULT_HF_REPO}/resolve/main/{file_name}");
             println!("[下载中] {url}");
+            // Use connect timeout + idle read timeout (no hard total cap that aborts slow links).
+            let client = build_http_client(&url, None, Some(Duration::from_secs(20)))?;
             match download_file_atomic(&client, &url, &dest, min_expected_bytes) {
                 Ok(bytes) => {
                     println!(
@@ -90,7 +109,7 @@ pub fn download_sensevoice_model(
 }
 
 fn download_file_atomic(
-    client: &Client,
+    client: &reqwest::blocking::Client,
     url: &str,
     dest: &Path,
     min_expected_bytes: u64,
@@ -103,8 +122,19 @@ fn download_file_atomic(
         return Err(format!("HTTP {}", resp.status()));
     }
 
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.starts_with("text/html") {
+        return Err(format!("服务端返回 HTML 页面而非模型文件 ({content_type})"));
+    }
+
     let total = resp.content_length();
     let part = dest.with_extension("part");
+    let mut guard = TempFileGuard::new(part.clone());
     let mut file =
         File::create(&part).map_err(|e| format!("创建临时文件失败 ({}): {e}", part.display()))?;
 
@@ -138,17 +168,33 @@ fn download_file_atomic(
     file.flush().map_err(|e| format!("刷新临时文件失败: {e}"))?;
     drop(file);
 
+    if let Some(expected) = total {
+        if written != expected {
+            return Err(format!(
+                "下载不完整（实际 {} 字节，Content-Length {} 字节）",
+                written, expected
+            ));
+        }
+    }
     if written < min_expected_bytes {
-        let _ = fs::remove_file(&part);
         return Err(format!(
             "下载文件大小异常（仅 {} 字节，预期至少 {} 字节）",
             written, min_expected_bytes
         ));
     }
 
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
+    if let Err(first_err) = fs::rename(&part, dest) {
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+            fs::rename(&part, dest)
+                .map_err(|e| format!("替换模型文件失败 ({}): {e}", dest.display()))?;
+        } else {
+            return Err(format!(
+                "重命名模型文件失败 ({}): {first_err}",
+                dest.display()
+            ));
+        }
     }
-    fs::rename(&part, dest).map_err(|e| format!("重命名模型文件失败 ({}): {e}", dest.display()))?;
+    guard.disarm();
     Ok(written)
 }

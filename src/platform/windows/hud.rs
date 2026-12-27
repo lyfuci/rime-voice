@@ -15,12 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, RegisterClassW,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
     CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-const HUD_WIDTH: i32 = 340;
+const HUD_WIDTH: i32 = 400;
 const HUD_HEIGHT: i32 = 44;
 const HUD_HIDE_TIMER_ID: usize = 1001;
 
@@ -98,8 +97,9 @@ impl HudWindow {
         unsafe {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 232, LWA_ALPHA);
             let rgn = CreateRoundRectRgn(0, 0, HUD_WIDTH + 1, HUD_HEIGHT + 1, 20, 20);
-            if !rgn.is_invalid() {
-                let _ = SetWindowRgn(hwnd, Some(rgn), true);
+            if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+                // Only free HRGN if SetWindowRgn failed; on success Windows owns it.
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
             }
         }
 
@@ -252,7 +252,7 @@ impl HudWindow {
                 y,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOSIZE | SWP_NOACTIVATE,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
@@ -362,12 +362,14 @@ unsafe extern "system" fn hud_wnd_proc(
                 },
             };
             let mut wide_text: Vec<u16> = OsStr::new(&state.text).encode_wide().collect();
-            DrawTextW(
-                hdc,
-                &mut wide_text,
-                &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
+            if !wide_text.is_empty() {
+                DrawTextW(
+                    hdc,
+                    &mut wide_text,
+                    &mut text_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
             SelectObject(hdc, old_font);
             let _ = DeleteObject(HGDIOBJ(font.0));
 

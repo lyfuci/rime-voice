@@ -13,14 +13,21 @@ if [[ "${1:-}" == "--release" ]]; then
 fi
 
 SYSROOT="$(rustc --print sysroot)"
-LLD_LINK="$(find "$SYSROOT" -name 'lld-link' -type f | head -n 1)"
+LLD_LINK="$(find "$SYSROOT" -name 'lld-link' -type f | sort | head -n 1 || true)"
 if [[ -z "$LLD_LINK" ]]; then
     echo "error: lld-link not found inside rustc sysroot ($SYSROOT)" >&2
     exit 1
 fi
 
-MSVC_LIB="$(find '/mnt/c/Program Files/Microsoft Visual Studio' -path '*/VC/Tools/MSVC/*/lib/x64' -type d 2>/dev/null | sort -V | tail -n 1)"
-SDK_ROOT="$(find '/mnt/c/Program Files (x86)/Windows Kits/10/Lib' -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+MSVC_LIB="$({
+    find '/mnt/c/Program Files/Microsoft Visual Studio' -path '*/VC/Tools/MSVC/*/lib/x64' -type d 2>/dev/null || true
+    find '/mnt/c/Program Files (x86)/Microsoft Visual Studio' -path '*/VC/Tools/MSVC/*/lib/x64' -type d 2>/dev/null || true
+} | sort -V | tail -n 1 || true)"
+
+SDK_ROOT="$({
+    find '/mnt/c/Program Files (x86)/Windows Kits/10/Lib' -maxdepth 1 -mindepth 1 -type d 2>/dev/null || true
+} | sort -V | tail -n 1 || true)"
+
 if [[ -z "$MSVC_LIB" || -z "$SDK_ROOT" ]]; then
     echo "error: Visual Studio MSVC or Windows 10/11 SDK libs not found on /mnt/c" >&2
     exit 1

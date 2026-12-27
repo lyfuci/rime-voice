@@ -1,9 +1,10 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -11,6 +12,16 @@ const VALUE_NAME: &str = "RimeVoice";
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
 }
 
 pub fn is_enabled() -> bool {
@@ -29,6 +40,7 @@ pub fn is_enabled() -> bool {
         {
             return false;
         }
+        let _guard = RegKeyGuard(hkey);
         let mut size: u32 = 0;
         let exists = RegQueryValueExW(
             hkey,
@@ -39,7 +51,6 @@ pub fn is_enabled() -> bool {
             Some(&mut size),
         )
         .is_ok();
-        let _ = RegCloseKey(hkey);
         exists && size > 0
     }
 }
@@ -49,17 +60,22 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
     let name = to_wide(VALUE_NAME);
     unsafe {
         let mut hkey = HKEY::default();
-        RegOpenKeyExW(
+        RegCreateKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
+            None,
             &mut hkey,
+            None,
         )
         .ok()
-        .map_err(|e| format!("打开开机启动注册表失败: {e}"))?;
+        .map_err(|e| format!("打开或创建开机启动注册表失败: {e}"))?;
+        let _guard = RegKeyGuard(hkey);
 
-        let result = if enable {
+        if enable {
             let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
             let quoted = format!("\"{}\"", exe.display());
             let wide = to_wide(&quoted);
@@ -68,10 +84,12 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
                 .ok()
                 .map_err(|e| format!("写入开机启动项失败: {e}"))
         } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
-            Ok(())
-        };
-        let _ = RegCloseKey(hkey);
-        result
+            let err = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+            if err.is_ok() || err == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                err.ok().map_err(|e| format!("移除开机启动项失败: {e}"))
+            }
+        }
     }
 }

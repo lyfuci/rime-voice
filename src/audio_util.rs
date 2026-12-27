@@ -87,9 +87,15 @@ pub fn rms_level(samples: &[f32]) -> f32 {
 pub fn encode_wav_pcm16(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
     let num_channels: u16 = 1;
     let bits_per_sample: u16 = 16;
-    let byte_rate: u32 = sample_rate * num_channels as u32 * (bits_per_sample as u32 / 8);
+    let bytes_per_sample = (bits_per_sample as u32) / 8;
+    let byte_rate: u32 = sample_rate
+        .saturating_mul(num_channels as u32)
+        .saturating_mul(bytes_per_sample);
     let block_align: u16 = num_channels * (bits_per_sample / 8);
-    let data_bytes: u32 = (samples.len() * 2) as u32;
+    // Clamp sample count so RIFF chunk size (36 + data_bytes) can never overflow u32.
+    let max_samples = ((u32::MAX - 36) / 2) as usize;
+    let safe_samples = &samples[..samples.len().min(max_samples)];
+    let data_bytes: u32 = (safe_samples.len() * 2) as u32;
     let riff_size: u32 = 36 + data_bytes;
 
     let mut buf = Vec::with_capacity(44 + data_bytes as usize);
@@ -107,7 +113,7 @@ pub fn encode_wav_pcm16(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_bytes.to_le_bytes());
 
-    for &s in samples {
+    for &s in safe_samples {
         let clamped = s.clamp(-1.0, 1.0);
         let pcm = (clamped * 32767.0).round() as i16;
         buf.extend_from_slice(&pcm.to_le_bytes());

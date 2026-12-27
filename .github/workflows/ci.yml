@@ -37,9 +37,26 @@ jobs:
         env:
           RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=/DEFAULTLIB:libcmt.lib -C link-arg=/NODEFAULTLIB:msvcrt.lib"
         run: cargo build --release --target x86_64-pc-windows-msvc
-      - name: Smoke check doctor
+      - name: Smoke check doctor (synchronous GUI-exe verification)
         shell: pwsh
-        run: .\target\x86_64-pc-windows-msvc\release\rime-voice.exe doctor
+        run: |
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = (Resolve-Path ".\target\x86_64-pc-windows-msvc\release\rime-voice.exe").Path
+          $psi.Arguments = "doctor"
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+          $p = [System.Diagnostics.Process]::Start($psi)
+          $errTask = $p.StandardError.ReadToEndAsync()
+          $out = $p.StandardOutput.ReadToEnd()
+          $p.WaitForExit()
+          Write-Host $out
+          $err = $errTask.GetAwaiter().GetResult()
+          if ($err) { Write-Host $err }
+          if ($p.ExitCode -ne 0) { throw "doctor exited with code $($p.ExitCode)" }
+          if ($out -notmatch "rime-voice doctor") { throw "doctor produced unexpected output" }
       - uses: actions/upload-artifact@v4
         with:
           name: rime-voice-windows-x64

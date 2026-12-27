@@ -16,7 +16,7 @@ use crate::hotkey::HotkeyAction;
 use crate::polish::polish_text;
 use crate::postprocess::HotwordReplacer;
 use crate::state::{AppEffect, AppEvent, AppPhase, SessionMachine};
-use audio::ActiveRecording;
+use audio::AudioService;
 use hotkey_win::GlobalHotkeyHook;
 use hud::HudWindow;
 use std::cell::RefCell;
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use tray::{TrayCommand, TrayController, TrayIconState, WM_TRAY_CALLBACK};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
 use windows::Win32::System::Console::{
@@ -40,16 +40,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage, MSG, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPED,
+    KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetTimer, TranslateMessage, MB_ICONERROR, MB_OK, MSG, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
+
+pub const ALREADY_RUNNING_MARKER: &str = "rime-voice 已在运行中";
 
 const CONTROLLER_CLASS_NAME: &str = "RimeVoiceDaemonControllerClass";
 const WM_APP_WAKE: u32 = WM_APP + 1;
 const WM_APP_SHOW_READY: u32 = WM_APP + 2;
 const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 3;
 const RECORDING_TICK_TIMER_ID: usize = 2001;
+const TRAY_RETRY_TIMER_ID: usize = 2002;
+const TRAY_RETRY_MAX_ATTEMPTS: u8 = 20;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -75,6 +79,8 @@ enum WorkerJob {
 
 enum UiNotice {
     Hotkey(HotkeyAction),
+    CaptureStopped(Option<(AudioClip, Duration)>),
+    CaptureError(String),
     TranscriptReady {
         cleaned_text: String,
         polish_enabled: bool,
@@ -85,6 +91,11 @@ enum UiNotice {
     InjectFailed(String),
 }
 
+enum DeferredShellAction {
+    OpenUrl(String),
+    OpenPath(PathBuf),
+}
+
 struct DaemonController {
     hwnd: HWND,
     config_path: PathBuf,
@@ -93,31 +104,70 @@ struct DaemonController {
     machine: SessionMachine,
     is_recording_flag: Arc<AtomicBool>,
     live_level_bits: Arc<AtomicU32>,
-    active_recording: Option<(ActiveRecording, Instant)>,
+    recording_started_at: Option<Instant>,
+    stopping_capture: bool,
+    audio_service: AudioService,
+    asr_manager: Arc<AsrManager>,
     hud: HudWindow,
     tray: TrayController,
+    tray_retry_remaining: u8,
     config_wizard_url: Option<String>,
+    ui_tx: mpsc::Sender<UiNotice>,
     rx: mpsc::Receiver<UiNotice>,
     worker_tx: mpsc::Sender<WorkerJob>,
 }
 
 thread_local! {
     static DAEMON: RefCell<Option<DaemonController>> = const { RefCell::new(None) };
+    static MENU_OPEN: RefCell<bool> = const { RefCell::new(false) };
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// Attaches to the parent console when running CLI subcommands from a `windows_subsystem = "windows"` build,
-/// without breaking redirected pipes (such as WSL invocation).
+fn post_wake(hwnd_raw: isize, tx: &mpsc::Sender<UiNotice>, notice: UiNotice) {
+    let _ = tx.send(notice);
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as *mut _)),
+            WM_APP_WAKE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Attaches to the parent console when running CLI subcommands from a `windows_subsystem = "windows"`
+/// build, without interfering with redirected stdout pipes (such as WSL or ProcessStartInfo).
 pub fn attach_parent_console_if_needed() {
     unsafe {
-        if let Ok(stdout) = GetStdHandle(STD_OUTPUT_HANDLE) {
-            if GetFileType(stdout) == FILE_TYPE_UNKNOWN {
-                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-            }
+        // In windows-0.61, GetStdHandle returns Err when the handle is NULL (typical for GUI apps
+        // launched directly in cmd.exe / PowerShell without redirection).
+        let needs_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(stdout) => GetFileType(stdout) == FILE_TYPE_UNKNOWN,
+            Err(_) => true,
+        };
+        if needs_attach {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
+    }
+}
+
+pub fn show_error_dialog(title: &str, msg: &str) {
+    // Do not pop up an error box when a second instance simply woke the running daemon's HUD.
+    if msg.contains(ALREADY_RUNNING_MARKER) {
+        return;
+    }
+    let wide_title = to_wide(title);
+    let wide_msg = to_wide(msg);
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(wide_msg.as_ptr()),
+            PCWSTR(wide_title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
@@ -131,7 +181,7 @@ pub fn notify_running_daemon_reload() {
 }
 
 struct SingleInstanceGuard {
-    _handle: HANDLE,
+    handle: HANDLE,
 }
 
 impl SingleInstanceGuard {
@@ -141,22 +191,34 @@ impl SingleInstanceGuard {
             let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()))
                 .map_err(|e| format!("创建单实例互斥锁失败: {e}"))?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
                 let class_name = to_wide(CONTROLLER_CLASS_NAME);
                 if let Ok(existing) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
                     let _ = PostMessageW(Some(existing), WM_APP_SHOW_READY, WPARAM(0), LPARAM(0));
                 }
                 return Err("rime-voice 已在运行中（请查看右下角系统托盘图标）。".to_string());
             }
-            Ok(Self { _handle: handle })
+            Ok(Self { handle })
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
         }
     }
 }
 
 pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
-    let _single_instance = SingleInstanceGuard::acquire()?;
+    let single_instance = SingleInstanceGuard::acquire()?;
     let cfg = load_or_init(&config_path)?;
     let hw_path = resolve_hotwords_path(&cfg, &config_path);
-    let replacer = HotwordReplacer::load_file(&hw_path).unwrap_or_default();
+    let (replacer, initial_hw_err) = match HotwordReplacer::load_file(&hw_path) {
+        Ok(r) => (r, None),
+        Err(err) => (HotwordReplacer::default(), Some(err)),
+    };
 
     let class_name = to_wide(CONTROLLER_CLASS_NAME);
     let tb_msg_name = to_wide("TaskbarCreated");
@@ -199,25 +261,11 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerJob>();
     let hwnd_raw = hwnd.0 as isize;
 
-    let wake_ui = {
-        let tx = ui_tx.clone();
-        move |notice: UiNotice| {
-            let _ = tx.send(notice);
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(hwnd_raw as *mut _)),
-                    WM_APP_WAKE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        }
-    };
-
-    // Dedicated background worker keeps all ONNX/HTTP/SendInput off the keyboard-hook UI thread.
-    let worker_wake = wake_ui.clone();
-    let worker_handle = thread::spawn(move || {
-        let asr_manager = AsrManager::new();
+    // Share a single AsrManager between worker and config wizard so testing never duplicates ~300MB RAM.
+    let shared_asr = Arc::new(AsrManager::new());
+    let worker_asr = Arc::clone(&shared_asr);
+    let worker_tx_ui = ui_tx.clone();
+    let _worker_handle = thread::spawn(move || {
         while let Ok(job) = worker_rx.recv() {
             match job {
                 WorkerJob::Transcribe {
@@ -226,21 +274,36 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     replacer,
                     clip,
                 } => {
+                    if clip.samples.is_empty() {
+                        post_wake(
+                            hwnd_raw,
+                            &worker_tx_ui,
+                            UiNotice::TranscriptReady {
+                                cleaned_text: String::new(),
+                                polish_enabled: false,
+                            },
+                        );
+                        continue;
+                    }
                     let req = AsrRequest {
                         audio: clip,
                         language: cfg.general.language,
                         hotwords: replacer.prompt_hints(40),
                     };
-                    match asr_manager.transcribe(&cfg, &config_path, None, &req) {
+                    match worker_asr.transcribe(&cfg, &config_path, None, &req) {
                         Ok(res) => {
                             let cleaned = replacer.apply(&res.text);
-                            worker_wake(UiNotice::TranscriptReady {
-                                cleaned_text: cleaned,
-                                polish_enabled: cfg.polish.enabled,
-                            });
+                            post_wake(
+                                hwnd_raw,
+                                &worker_tx_ui,
+                                UiNotice::TranscriptReady {
+                                    cleaned_text: cleaned,
+                                    polish_enabled: cfg.polish.enabled,
+                                },
+                            );
                         }
                         Err(err) => {
-                            worker_wake(UiNotice::TranscriptFailed(err));
+                            post_wake(hwnd_raw, &worker_tx_ui, UiNotice::TranscriptFailed(err));
                         }
                     }
                 }
@@ -249,8 +312,10 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     raw_text,
                     hotwords,
                 } => match polish_text(&cfg.polish, &raw_text, cfg.general.language, &hotwords) {
-                    Ok(polished) => worker_wake(UiNotice::PolishReady(polished)),
-                    Err(err) => worker_wake(UiNotice::PolishFailed(err)),
+                    Ok(polished) => {
+                        post_wake(hwnd_raw, &worker_tx_ui, UiNotice::PolishReady(polished))
+                    }
+                    Err(err) => post_wake(hwnd_raw, &worker_tx_ui, UiNotice::PolishFailed(err)),
                 },
                 WorkerJob::Inject {
                     text,
@@ -258,7 +323,7 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     restore_clipboard,
                 } => {
                     if let Err(err) = inject::inject_text(&text, mode, restore_clipboard) {
-                        worker_wake(UiNotice::InjectFailed(err));
+                        post_wake(hwnd_raw, &worker_tx_ui, UiNotice::InjectFailed(err));
                     }
                 }
                 WorkerJob::Shutdown => break,
@@ -266,20 +331,17 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
     });
 
-    let is_recording_flag = Arc::new(AtomicBool::new(false));
-    let hook_wake = wake_ui.clone();
-    let _hook =
-        GlobalHotkeyHook::install(&cfg.hotkey, Arc::clone(&is_recording_flag), move |action| {
-            hook_wake(UiNotice::Hotkey(action));
-        })?;
-
     let hud = HudWindow::create(cfg.ui.show_hud)?;
     let tray = TrayController::install(hwnd, cfg.hotkey.trigger.display_zh())?;
-    hud.show_ready(
-        cfg.hotkey.trigger.display_zh(),
-        cfg.asr.active_backend.short_label(),
-        false,
-    );
+    if let Some(hw_err) = initial_hw_err {
+        hud.show_error(&hw_err);
+    } else {
+        hud.show_ready(
+            cfg.hotkey.trigger.display_zh(),
+            cfg.asr.active_backend.short_label(),
+            false,
+        );
+    }
     tray.show_startup_balloon(
         "rime-voice 已就绪",
         &format!(
@@ -287,7 +349,25 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             cfg.hotkey.trigger.display_zh()
         ),
     );
+    let tray_retry_remaining = if tray.is_installed() {
+        0
+    } else {
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TRAY_RETRY_TIMER_ID, 1000, None);
+        }
+        TRAY_RETRY_MAX_ATTEMPTS
+    };
     let machine = SessionMachine::new(Duration::from_millis(cfg.audio.min_duration_ms));
+    let audio_service = AudioService::spawn();
+    let is_recording_flag = Arc::new(AtomicBool::new(false));
+
+    // Install WH_KEYBOARD_LL LAST — right before entering GetMessageW — so the UI thread
+    // begins pumping messages immediately and never triggers Windows' LowLevelHooksTimeout.
+    let hook_tx = ui_tx.clone();
+    let hook =
+        GlobalHotkeyHook::install(&cfg.hotkey, Arc::clone(&is_recording_flag), move |action| {
+            post_wake(hwnd_raw, &hook_tx, UiNotice::Hotkey(action));
+        })?;
 
     DAEMON.with(|slot| {
         *slot.borrow_mut() = Some(DaemonController {
@@ -298,32 +378,47 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             machine,
             is_recording_flag,
             live_level_bits: Arc::new(AtomicU32::new(0)),
-            active_recording: None,
+            recording_started_at: None,
+            stopping_capture: false,
+            audio_service,
+            asr_manager: shared_asr,
             hud,
             tray,
+            tray_retry_remaining,
             config_wizard_url: None,
+            ui_tx,
             rx: ui_rx,
             worker_tx: worker_tx.clone(),
         });
     });
 
     // Standard Win32 message loop drives WH_KEYBOARD_LL, Tray, HUD, and timers.
+    // Check `.0 > 0` so GetMessageW error (-1) terminates cleanly rather than spinning.
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 
+    // Critical teardown ordering:
+    // 1. Unhook WH_KEYBOARD_LL FIRST so global keyboard input never stalls during shutdown.
+    drop(hook);
+    // 2. Take DaemonController out of RefCell BEFORE dropping it (avoids reentrant borrow panic
+    //    if DestroyWindow / Shell_NotifyIconW dispatches messages during Drop).
+    let controller = DAEMON.with(|slot| slot.borrow_mut().take());
+    if let Some(ctrl) = controller {
+        ctrl.audio_service.shutdown();
+        drop(ctrl);
+    }
     let _ = worker_tx.send(WorkerJob::Shutdown);
-    DAEMON.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
-    let _ = worker_handle.join();
+    // 3. Release single-instance mutex immediately so user can relaunch without waiting on
+    //    any in-flight network request on the detached worker thread.
+    drop(single_instance);
     Ok(())
 }
 
@@ -337,6 +432,40 @@ impl DaemonController {
                 }
                 UiNotice::Hotkey(HotkeyAction::CancelRecording) => {
                     self.dispatch_event(AppEvent::CancelHotkey);
+                }
+                UiNotice::CaptureStopped(captured) => {
+                    self.stopping_capture = false;
+                    self.recording_started_at = None;
+                    match captured {
+                        Some((clip, duration)) => {
+                            let follow_effects =
+                                self.machine.handle(AppEvent::RecordingStopped { duration });
+                            let entered_transcribing =
+                                matches!(self.machine.phase(), AppPhase::Transcribing);
+                            self.sync_phase_indicators();
+                            for fe in follow_effects {
+                                self.execute_effect(fe);
+                            }
+                            if entered_transcribing {
+                                let _ = self.worker_tx.send(WorkerJob::Transcribe {
+                                    cfg: self.cfg.clone(),
+                                    config_path: self.config_path.clone(),
+                                    replacer: self.replacer.clone(),
+                                    clip,
+                                });
+                            }
+                        }
+                        None => {
+                            self.dispatch_event(AppEvent::CaptureError {
+                                error: "录音设备未返回有效音频".to_string(),
+                            });
+                        }
+                    }
+                }
+                UiNotice::CaptureError(error) => {
+                    self.stopping_capture = false;
+                    self.recording_started_at = None;
+                    self.dispatch_event(AppEvent::CaptureError { error });
                 }
                 UiNotice::TranscriptReady {
                     cleaned_text,
@@ -365,7 +494,10 @@ impl DaemonController {
     }
 
     fn on_recording_tick(&mut self) {
-        if let Some((_, started_at)) = &self.active_recording {
+        if self.stopping_capture {
+            return;
+        }
+        if let Some(started_at) = self.recording_started_at {
             let elapsed = started_at.elapsed();
             let max_sec = self.cfg.audio.max_duration_sec.max(5);
             if elapsed >= Duration::from_secs(max_sec) {
@@ -399,55 +531,43 @@ impl DaemonController {
             AppEffect::StartCapture => {
                 let level_bits = Arc::clone(&self.live_level_bits);
                 level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                let cb = Arc::new(move |lv: f32| {
+                let on_level = Arc::new(move |lv: f32| {
                     level_bits.store(lv.to_bits(), Ordering::Relaxed);
                 });
-                match ActiveRecording::start(&self.cfg.audio.input_device, cb) {
-                    Ok(rec) => {
-                        self.active_recording = Some((rec, Instant::now()));
-                        unsafe {
-                            let _ = SetTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID, 60, None);
-                        }
-                    }
-                    Err(err) => {
-                        // Roll back phase if microphone failed to open.
-                        self.dispatch_event(AppEvent::CancelHotkey);
-                        sound::play_cue(crate::state::AudioCue::Error, self.cfg.ui.play_sound);
-                        self.hud.show_error(&err);
-                    }
+                let err_tx = self.ui_tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                let on_error = Arc::new(move |err: String| {
+                    post_wake(hwnd_raw, &err_tx, UiNotice::CaptureError(err));
+                });
+                self.stopping_capture = false;
+                self.recording_started_at = Some(Instant::now());
+                self.audio_service
+                    .start(self.cfg.audio.input_device.clone(), on_level, on_error);
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID, 60, None);
                 }
             }
             AppEffect::StopCaptureAndSubmit => {
+                if self.stopping_capture {
+                    return;
+                }
+                self.stopping_capture = true;
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID);
                 }
-                if let Some((rec, started_at)) = self.active_recording.take() {
-                    let duration = started_at.elapsed();
-                    let clip = rec.stop();
-                    let follow_effects =
-                        self.machine.handle(AppEvent::RecordingStopped { duration });
-                    let entered_transcribing =
-                        matches!(self.machine.phase(), AppPhase::Transcribing);
-                    for fe in follow_effects {
-                        self.execute_effect(fe);
-                    }
-                    if entered_transcribing {
-                        let _ = self.worker_tx.send(WorkerJob::Transcribe {
-                            cfg: self.cfg.clone(),
-                            config_path: self.config_path.clone(),
-                            replacer: self.replacer.clone(),
-                            clip,
-                        });
-                    }
-                }
+                let tx = self.ui_tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                self.audio_service.stop_and_deliver(move |captured| {
+                    post_wake(hwnd_raw, &tx, UiNotice::CaptureStopped(captured));
+                });
             }
             AppEffect::StopCaptureDiscard => {
+                self.stopping_capture = false;
+                self.recording_started_at = None;
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID);
                 }
-                if let Some((rec, _)) = self.active_recording.take() {
-                    rec.discard();
-                }
+                self.audio_service.discard();
             }
             AppEffect::RunPolish(raw_text) => {
                 let _ = self.worker_tx.send(WorkerJob::Polish {
@@ -501,9 +621,32 @@ impl DaemonController {
         );
     }
 
-    fn reinstall_tray_icon(&self) {
+    fn reinstall_tray_icon(&mut self) {
         let (icon_state, tip) = self.current_tray_state();
-        self.tray.reinstall(icon_state, &tip);
+        if self.tray.reinstall(icon_state, &tip) && self.tray_retry_remaining > 0 {
+            self.tray_retry_remaining = 0;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TRAY_RETRY_TIMER_ID);
+            }
+        }
+    }
+
+    fn on_tray_retry_tick(&mut self) {
+        if self.tray.is_installed() || self.tray_retry_remaining == 0 {
+            self.tray_retry_remaining = 0;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TRAY_RETRY_TIMER_ID);
+            }
+            return;
+        }
+        self.tray_retry_remaining -= 1;
+        let (icon_state, tip) = self.current_tray_state();
+        if self.tray.reinstall(icon_state, &tip) || self.tray_retry_remaining == 0 {
+            self.tray_retry_remaining = 0;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TRAY_RETRY_TIMER_ID);
+            }
+        }
     }
 
     fn current_tray_state(&self) -> (TrayIconState, String) {
@@ -536,18 +679,32 @@ impl DaemonController {
         self.tray.set_state(icon_state, &tip);
     }
 
+    fn apply_config(&mut self, new_cfg: AppConfig) -> Option<String> {
+        let hw_path = resolve_hotwords_path(&new_cfg, &self.config_path);
+        let hw_err = match HotwordReplacer::load_file(&hw_path) {
+            Ok(r) => {
+                self.replacer = r;
+                None
+            }
+            Err(e) => Some(e),
+        };
+        GlobalHotkeyHook::update_config(&new_cfg.hotkey);
+        self.machine
+            .set_min_record_duration(Duration::from_millis(new_cfg.audio.min_duration_ms));
+        self.hud.set_enabled(new_cfg.ui.show_hud);
+        self.cfg = new_cfg;
+        self.sync_phase_indicators();
+        hw_err
+    }
+
     fn reload_from_disk(&mut self, toast: &str) {
         match load_or_init(&self.config_path) {
             Ok(new_cfg) => {
-                let hw_path = resolve_hotwords_path(&new_cfg, &self.config_path);
-                self.replacer = HotwordReplacer::load_file(&hw_path).unwrap_or_default();
-                GlobalHotkeyHook::update_config(&new_cfg.hotkey);
-                self.machine
-                    .set_min_record_duration(Duration::from_millis(new_cfg.audio.min_duration_ms));
-                self.hud.set_enabled(new_cfg.ui.show_hud);
-                self.cfg = new_cfg;
-                self.sync_phase_indicators();
-                self.hud.show_done(toast);
+                if let Some(err) = self.apply_config(new_cfg) {
+                    self.hud.show_error(&err);
+                } else {
+                    self.hud.show_done(toast);
+                }
             }
             Err(err) => {
                 self.hud.show_error(&err);
@@ -555,10 +712,9 @@ impl DaemonController {
         }
     }
 
-    fn open_config_wizard(&mut self) {
+    fn ensure_config_wizard_url(&mut self) -> Result<String, String> {
         if let Some(url) = &self.config_wizard_url {
-            tray::open_url_in_browser(url);
-            return;
+            return Ok(url.clone());
         }
         let hwnd_raw = self.hwnd.0 as isize;
         let on_saved = Arc::new(move || unsafe {
@@ -569,14 +725,34 @@ impl DaemonController {
                 LPARAM(0),
             );
         });
-        match config_ui::spawn_config_server(self.config_path.clone(), on_saved) {
-            Ok(handle) => {
-                tray::open_url_in_browser(&handle.url);
-                self.config_wizard_url = Some(handle.url);
-            }
+        let handle = config_ui::spawn_config_server(
+            self.config_path.clone(),
+            Arc::clone(&self.asr_manager),
+            on_saved,
+        )?;
+        self.config_wizard_url = Some(handle.url.clone());
+        Ok(handle.url)
+    }
+
+    /// Merges a single tray-toggle change on top of the latest on-disk config.toml
+    /// so manual edits to other fields are never silently overwritten, and syncs
+    /// all live runtime state (hotkey, replacer, HUD, min duration) with the saved config.
+    fn mutate_and_save_config(&mut self, mutate: impl FnOnce(&mut AppConfig)) {
+        let mut latest = match load_or_init(&self.config_path) {
+            Ok(cfg) => cfg,
             Err(err) => {
-                self.hud.show_error(&err);
+                self.hud
+                    .show_error(&format!("配置文件存在错误，未覆盖保存：{err}"));
+                return;
             }
+        };
+        mutate(&mut latest);
+        if let Err(err) = save_config(&self.config_path, &latest) {
+            self.hud.show_error(&err);
+            return;
+        }
+        if let Some(hw_err) = self.apply_config(latest) {
+            self.hud.show_error(&hw_err);
         }
     }
 
@@ -589,37 +765,31 @@ impl DaemonController {
         }
     }
 
-    fn handle_tray_click(&mut self) {
-        let autostart_on = autostart::is_enabled();
-        let Some(cmd) = self
-            .tray
-            .show_context_menu(&self.cfg, autostart_on, self.phase_label())
-        else {
-            return;
-        };
+    /// Applies the selected tray command and returns any deferred `ShellExecuteW` action
+    /// to execute AFTER the `DAEMON` `RefCell` borrow has been released.
+    fn apply_tray_command(
+        &mut self,
+        cmd: TrayCommand,
+        autostart_on: bool,
+    ) -> Option<DeferredShellAction> {
         match cmd {
             TrayCommand::SelectBackend(kind) => {
-                self.cfg.asr.active_backend = kind;
-                let _ = save_config(&self.config_path, &self.cfg);
-                self.sync_phase_indicators();
+                self.mutate_and_save_config(|c| c.asr.active_backend = kind);
             }
             TrayCommand::SelectLanguage(lang) => {
-                self.cfg.general.language = lang;
-                let _ = save_config(&self.config_path, &self.cfg);
-                self.sync_phase_indicators();
+                self.mutate_and_save_config(|c| c.general.language = lang);
             }
             TrayCommand::TogglePolish => {
-                self.cfg.polish.enabled = !self.cfg.polish.enabled;
-                let _ = save_config(&self.config_path, &self.cfg);
+                let next = !self.cfg.polish.enabled;
+                self.mutate_and_save_config(|c| c.polish.enabled = next);
             }
             TrayCommand::ToggleHud => {
-                self.cfg.ui.show_hud = !self.cfg.ui.show_hud;
-                self.hud.set_enabled(self.cfg.ui.show_hud);
-                let _ = save_config(&self.config_path, &self.cfg);
+                let next = !self.cfg.ui.show_hud;
+                self.mutate_and_save_config(|c| c.ui.show_hud = next);
             }
             TrayCommand::ToggleSound => {
-                self.cfg.ui.play_sound = !self.cfg.ui.play_sound;
-                let _ = save_config(&self.config_path, &self.cfg);
+                let next = !self.cfg.ui.play_sound;
+                self.mutate_and_save_config(|c| c.ui.play_sound = next);
             }
             TrayCommand::ToggleAutostart => {
                 let target = !autostart_on;
@@ -627,15 +797,16 @@ impl DaemonController {
                     self.hud.show_error(&err);
                 }
             }
-            TrayCommand::OpenWizard => {
-                self.open_config_wizard();
-            }
+            TrayCommand::OpenWizard => match self.ensure_config_wizard_url() {
+                Ok(url) => return Some(DeferredShellAction::OpenUrl(url)),
+                Err(err) => self.hud.show_error(&err),
+            },
             TrayCommand::OpenConfig => {
-                tray::open_path_in_shell(&self.config_path);
+                return Some(DeferredShellAction::OpenPath(self.config_path.clone()));
             }
             TrayCommand::OpenHotwords => {
                 let path = resolve_hotwords_path(&self.cfg, &self.config_path);
-                tray::open_path_in_shell(&path);
+                return Some(DeferredShellAction::OpenPath(path));
             }
             TrayCommand::ReloadConfig => {
                 self.reload_from_disk("已重新加载配置与热词");
@@ -643,6 +814,61 @@ impl DaemonController {
             TrayCommand::Exit => unsafe {
                 PostQuitMessage(0);
             },
+        }
+        None
+    }
+}
+
+fn run_tray_menu_reentrancy_safe() {
+    // Prevent opening two nested tray menus simultaneously.
+    let already_open = MENU_OPEN.with(|m| {
+        let mut flag = m.borrow_mut();
+        if *flag {
+            true
+        } else {
+            *flag = true;
+            false
+        }
+    });
+    if already_open {
+        return;
+    }
+
+    // 1. Briefly borrow DAEMON only to snapshot menu inputs, then release the borrow
+    //    BEFORE calling TrackPopupMenu (which runs a nested Win32 modal message loop).
+    let snapshot = DAEMON.with(|slot| {
+        slot.try_borrow().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|c| (c.hwnd, c.cfg.clone(), c.phase_label()))
+        })
+    });
+    let autostart_on = autostart::is_enabled();
+
+    let chosen = snapshot.and_then(|(hwnd, cfg, phase_label)| {
+        tray::show_context_menu_detached(hwnd, &cfg, autostart_on, phase_label)
+    });
+
+    MENU_OPEN.with(|m| {
+        *m.borrow_mut() = false;
+    });
+
+    // 2. Re-borrow briefly to apply state mutation, returning any ShellExecuteW action
+    //    to run completely outside the RefCell borrow.
+    let deferred = chosen.and_then(|cmd| {
+        DAEMON.with(|slot| {
+            slot.try_borrow_mut().ok().and_then(|mut guard| {
+                guard
+                    .as_mut()
+                    .and_then(|c| c.apply_tray_command(cmd, autostart_on))
+            })
+        })
+    });
+
+    if let Some(action) = deferred {
+        match action {
+            DeferredShellAction::OpenUrl(url) => tray::open_url_in_browser(&url),
+            DeferredShellAction::OpenPath(path) => tray::open_path_in_shell(&path),
         }
     }
 }
@@ -656,32 +882,50 @@ unsafe extern "system" fn daemon_wnd_proc(
     match msg {
         WM_APP_WAKE => {
             DAEMON.with(|slot| {
-                if let Some(ctrl) = slot.borrow_mut().as_mut() {
-                    ctrl.drain_notices();
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        ctrl.drain_notices();
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_APP_SHOW_READY => {
             DAEMON.with(|slot| {
-                if let Some(ctrl) = slot.borrow_mut().as_mut() {
-                    ctrl.show_already_running_toast();
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(ctrl) = guard.as_ref() {
+                        ctrl.show_already_running_toast();
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_APP_RELOAD_CONFIG => {
             DAEMON.with(|slot| {
-                if let Some(ctrl) = slot.borrow_mut().as_mut() {
-                    ctrl.reload_from_disk("配置已保存并热重载");
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        ctrl.reload_from_disk("配置已保存并热重载");
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == RECORDING_TICK_TIMER_ID => {
             DAEMON.with(|slot| {
-                if let Some(ctrl) = slot.borrow_mut().as_mut() {
-                    ctrl.on_recording_tick();
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        ctrl.on_recording_tick();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TRAY_RETRY_TIMER_ID => {
+            DAEMON.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        ctrl.on_tray_retry_tick();
+                    }
                 }
             });
             LRESULT(0)
@@ -689,18 +933,16 @@ unsafe extern "system" fn daemon_wnd_proc(
         WM_TRAY_CALLBACK => {
             let event = lparam.0 as u32;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                DAEMON.with(|slot| {
-                    if let Some(ctrl) = slot.borrow_mut().as_mut() {
-                        ctrl.handle_tray_click();
-                    }
-                });
+                run_tray_menu_reentrancy_safe();
             }
             LRESULT(0)
         }
         m if m != 0 && m == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) => {
             DAEMON.with(|slot| {
-                if let Some(ctrl) = slot.borrow_mut().as_mut() {
-                    ctrl.reinstall_tray_icon();
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        ctrl.reinstall_tray_icon();
+                    }
                 }
             });
             LRESULT(0)

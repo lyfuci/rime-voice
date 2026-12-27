@@ -28,8 +28,11 @@ impl HotwordReplacer {
         let mut rules = Vec::new();
         let mut hints = Vec::new();
 
-        for raw_line in tsv.lines() {
-            let line = raw_line.trim();
+        // Strip UTF-8 BOM prepended by Windows Notepad / Excel / PowerShell.
+        let clean_tsv = tsv.strip_prefix('\u{feff}').unwrap_or(tsv);
+
+        for raw_line in clean_tsv.lines() {
+            let line = raw_line.trim_start_matches('\u{feff}').trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -93,6 +96,25 @@ impl HotwordReplacer {
         }
         out.trim().to_string()
     }
+}
+
+/// Removes `<think>...</think>` reasoning blocks emitted by thinking LLMs (e.g. Qwen3, DeepSeek-R1),
+/// including unclosed trailing `<think>...` if truncated by token/time limit.
+pub fn strip_thinking_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 /// Removes SenseVoice metadata tokens like `<|zh|>`, `<|NEUTRAL|>`, `<|Speech|>`, `<|withitn|>`.
@@ -185,5 +207,26 @@ GPUStack
         let tsv = "云\tCloud\n云代码\tClaude Code\n";
         let rep = HotwordReplacer::parse_tsv(tsv);
         assert_eq!(rep.apply("打开云代码"), "打开Claude Code");
+    }
+
+    #[test]
+    fn strips_utf8_bom_on_comment_and_rule_lines() {
+        let tsv = "\u{feff}# 注释行\r\n\u{feff}Cloud Code\tClaude Code\r\n";
+        let rep = HotwordReplacer::parse_tsv(tsv);
+        assert_eq!(rep.rule_count(), 1);
+        assert_eq!(rep.hint_count(), 1);
+        assert_eq!(rep.apply("用 cloud code"), "用 Claude Code");
+    }
+
+    #[test]
+    fn strips_qwen_thinking_blocks() {
+        assert_eq!(
+            strip_thinking_blocks("<think>分析一下用户的口语</think>\n帮我打开终端。"),
+            "帮我打开终端。"
+        );
+        assert_eq!(
+            strip_thinking_blocks("前半句<think>未闭合的思考内容"),
+            "前半句"
+        );
     }
 }

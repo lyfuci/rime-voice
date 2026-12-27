@@ -24,6 +24,9 @@ pub enum AppEvent {
     RecordingStopped {
         duration: Duration,
     },
+    CaptureError {
+        error: String,
+    },
     MaxDurationReached,
     TranscriptReady {
         cleaned_text: String,
@@ -106,6 +109,14 @@ impl SessionMachine {
                     AppEffect::HideHud,
                 ]
             }
+            (AppPhase::Recording, AppEvent::CaptureError { error }) => {
+                self.phase = AppPhase::Idle;
+                vec![
+                    AppEffect::StopCaptureDiscard,
+                    AppEffect::PlayCue(AudioCue::Error),
+                    AppEffect::ShowHudError(error),
+                ]
+            }
             (AppPhase::Recording, AppEvent::RecordingStopped { duration }) => {
                 if duration < self.min_record_duration {
                     self.phase = AppPhase::Idle;
@@ -153,21 +164,20 @@ impl SessionMachine {
                     AppEffect::ShowHudError(error),
                 ]
             }
-            (AppPhase::Polishing { .. }, AppEvent::PolishReady { text }) => {
-                let final_text = text.trim().to_string();
-                self.phase = AppPhase::Idle;
-                if final_text.is_empty() {
-                    vec![
-                        AppEffect::PlayCue(AudioCue::Cancel),
-                        AppEffect::ShowHudEmpty,
-                    ]
+            (AppPhase::Polishing { raw_text }, AppEvent::PolishReady { text }) => {
+                // Never drop the user's dictated text if polish returns empty (e.g. safety filter or reasoning exhaustion).
+                let trimmed = text.trim();
+                let final_text = if trimmed.is_empty() {
+                    raw_text.clone()
                 } else {
-                    vec![
-                        AppEffect::InjectText(final_text.clone()),
-                        AppEffect::PlayCue(AudioCue::Done),
-                        AppEffect::ShowHudDone(final_text),
-                    ]
-                }
+                    trimmed.to_string()
+                };
+                self.phase = AppPhase::Idle;
+                vec![
+                    AppEffect::InjectText(final_text.clone()),
+                    AppEffect::PlayCue(AudioCue::Done),
+                    AppEffect::ShowHudDone(final_text),
+                ]
             }
             (AppPhase::Polishing { raw_text }, AppEvent::PolishFailed { error: _ }) => {
                 // Graceful degradation: never drop the user's dictated text if optional polish fails.
@@ -233,7 +243,19 @@ mod tests {
     }
 
     #[test]
-    fn polish_failure_falls_back_to_raw_transcript() {
+    fn capture_error_returns_cleanly_to_idle() {
+        let mut sm = SessionMachine::new(Duration::from_millis(200));
+        sm.handle(AppEvent::ToggleHotkey);
+        let e = sm.handle(AppEvent::CaptureError {
+            error: "mic unplugged".into(),
+        });
+        assert_eq!(sm.phase(), &AppPhase::Idle);
+        assert!(e.contains(&AppEffect::StopCaptureDiscard));
+        assert!(e.contains(&AppEffect::ShowHudError("mic unplugged".into())));
+    }
+
+    #[test]
+    fn polish_failure_and_empty_response_both_fall_back_to_raw_transcript() {
         let mut sm = SessionMachine::new(Duration::from_millis(200));
         sm.handle(AppEvent::ToggleHotkey);
         sm.handle(AppEvent::RecordingStopped {
@@ -251,5 +273,18 @@ mod tests {
         });
         assert_eq!(sm.phase(), &AppPhase::Idle);
         assert!(e2.contains(&AppEffect::InjectText("测试原始转写".into())));
+
+        // Empty polish response must also preserve raw_text.
+        sm.handle(AppEvent::ToggleHotkey);
+        sm.handle(AppEvent::RecordingStopped {
+            duration: Duration::from_secs(2),
+        });
+        sm.handle(AppEvent::TranscriptReady {
+            cleaned_text: "不能丢的原文".into(),
+            polish_enabled: true,
+        });
+        let e3 = sm.handle(AppEvent::PolishReady { text: "   ".into() });
+        assert_eq!(sm.phase(), &AppPhase::Idle);
+        assert!(e3.contains(&AppEffect::InjectText("不能丢的原文".into())));
     }
 }
