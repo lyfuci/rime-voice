@@ -3,12 +3,16 @@ use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::ptr::{copy_nonoverlapping, null_mut};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+};
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -25,6 +29,7 @@ const CMD_TOGGLE_POLISH: u32 = 301;
 const CMD_TOGGLE_HUD: u32 = 302;
 const CMD_TOGGLE_SOUND: u32 = 303;
 const CMD_TOGGLE_AUTOSTART: u32 = 304;
+const CMD_OPEN_WIZARD: u32 = 400;
 const CMD_OPEN_CONFIG: u32 = 401;
 const CMD_OPEN_HOTWORDS: u32 = 402;
 const CMD_RELOAD: u32 = 403;
@@ -45,6 +50,7 @@ pub enum TrayCommand {
     ToggleHud,
     ToggleSound,
     ToggleAutostart,
+    OpenWizard,
     OpenConfig,
     OpenHotwords,
     ReloadConfig,
@@ -53,6 +59,14 @@ pub enum TrayCommand {
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn copy_wide_into(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
+    let max_len = dst.len().saturating_sub(1);
+    let copy_len = wide.len().min(max_len);
+    dst[..copy_len].copy_from_slice(&wide[..copy_len]);
 }
 
 pub struct TrayController {
@@ -91,15 +105,43 @@ impl TrayController {
         })
     }
 
+    pub fn reinstall(&self, state: TrayIconState, tip: &str) {
+        let icon = self.icon_for(state);
+        let nid = make_nid(self.hwnd, icon, tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+
     pub fn set_state(&self, state: TrayIconState, tip: &str) {
-        let icon = match state {
-            TrayIconState::Idle => self.icon_idle,
-            TrayIconState::Recording => self.icon_recording,
-            TrayIconState::Busy => self.icon_busy,
-        };
+        let icon = self.icon_for(state);
         let nid = make_nid(self.hwnd, icon, tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    pub fn show_startup_balloon(&self, title: &str, body: &str) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        copy_wide_into(&mut nid.szInfoTitle, title);
+        copy_wide_into(&mut nid.szInfo, body);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn icon_for(&self, state: TrayIconState) -> HICON {
+        match state {
+            TrayIconState::Idle => self.icon_idle,
+            TrayIconState::Recording => self.icon_recording,
+            TrayIconState::Busy => self.icon_busy,
         }
     }
 
@@ -195,10 +237,17 @@ impl TrayController {
             add_toggle(CMD_TOGGLE_AUTOSTART, "开机自动启动", autostart_on);
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let open_cfg = to_wide("打开配置文件 (config.toml)");
+            let open_wizard = to_wide("图形配置向导（浏览器打开）...");
+            let open_cfg = to_wide("打开原始配置 (config.toml)");
             let open_hw = to_wide("打开热词纠错表 (hotwords.tsv)");
             let reload = to_wide("重新加载配置与热词");
             let exit = to_wide("退出 rime-voice");
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_WIZARD as usize,
+                PCWSTR(open_wizard.as_ptr()),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -253,6 +302,7 @@ impl TrayController {
                 CMD_TOGGLE_HUD => Some(TrayCommand::ToggleHud),
                 CMD_TOGGLE_SOUND => Some(TrayCommand::ToggleSound),
                 CMD_TOGGLE_AUTOSTART => Some(TrayCommand::ToggleAutostart),
+                CMD_OPEN_WIZARD => Some(TrayCommand::OpenWizard),
                 CMD_OPEN_CONFIG => Some(TrayCommand::OpenConfig),
                 CMD_OPEN_HOTWORDS => Some(TrayCommand::OpenHotwords),
                 CMD_RELOAD => Some(TrayCommand::ReloadConfig),
@@ -295,6 +345,21 @@ pub fn open_path_in_shell(path: &Path) {
     }
 }
 
+pub fn open_url_in_browser(url: &str) {
+    let verb = to_wide("open");
+    let target = to_wide(url);
+    unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn make_nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -305,50 +370,83 @@ fn make_nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..Default::default()
     };
-    let wide: Vec<u16> = OsStr::new(tip).encode_wide().collect();
-    let max_len = nid.szTip.len().saturating_sub(1);
-    let copy_len = wide.len().min(max_len);
-    nid.szTip[..copy_len].copy_from_slice(&wide[..copy_len]);
+    copy_wide_into(&mut nid.szTip, tip);
     nid
 }
 
-/// Procedurally builds a crisp 16x16 BGRA microphone icon with zero external asset files.
+/// Procedurally builds a crisp HiDPI 32x32 32-bit ARGB DIB microphone icon with proper mask.
 fn create_circle_icon(r: u8, g: u8, b: u8) -> Result<HICON, String> {
-    const SIZE: i32 = 16;
+    const SIZE: i32 = 32;
     let mut bgra = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let row_mask_bytes = (SIZE / 8) as usize;
+    let mut mask_bytes = vec![0u8; (SIZE as usize) * row_mask_bytes];
+
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let dist = (dx * dx + dy * dy).sqrt();
+            let fx = x as f32 - 15.5;
+            let fy = y as f32 - 15.5;
+            let dist = (fx * fx + fy * fy).sqrt();
             let idx = ((y * SIZE + x) * 4) as usize;
-            if dist <= 7.2 {
-                // Draw a clean white microphone capsule glyph in the center.
-                let is_capsule = (6..=9).contains(&x) && (3..=8).contains(&y);
-                let is_arc = (y == 9 && (5..=10).contains(&x))
-                    || (y == 8 && (x == 5 || x == 10))
-                    || (y == 10 && (6..=9).contains(&x));
-                let is_stem = (x == 7 || x == 8) && (10..=12).contains(&y);
-                let is_base = y == 12 && (5..=10).contains(&x);
 
-                if is_capsule || is_arc || is_stem || is_base {
+            if dist <= 14.8 {
+                let alpha = if dist > 13.8 {
+                    ((14.8 - dist) * 255.0).clamp(0.0, 255.0) as u8
+                } else {
+                    255
+                };
+                // Draw a crisp white microphone glyph inside the circle.
+                let dx = fx.abs();
+                let in_capsule = dx <= 3.6
+                    && (-9.5..=1.5).contains(&fy)
+                    && (fy >= -6.5 || (dx * dx + (fy + 6.5) * (fy + 6.5)).sqrt() <= 3.6)
+                    && (fy <= -1.5 || (dx * dx + (fy + 1.5) * (fy + 1.5)).sqrt() <= 3.6);
+                let arc_r = (dx * dx + (fy + 0.5) * (fy + 0.5)).sqrt();
+                let in_arc = fy >= -1.0 && (5.2..=7.2).contains(&arc_r);
+                let in_stem = dx <= 1.2 && (6.5..=10.2).contains(&fy);
+                let in_base = dx <= 4.6 && (9.5..=11.4).contains(&fy);
+
+                if in_capsule || in_arc || in_stem || in_base {
                     bgra[idx] = 255;
                     bgra[idx + 1] = 255;
                     bgra[idx + 2] = 255;
-                    bgra[idx + 3] = 255;
+                    bgra[idx + 3] = alpha;
                 } else {
-                    bgra[idx] = b;
-                    bgra[idx + 1] = g;
-                    bgra[idx + 2] = r;
-                    bgra[idx + 3] = 255;
+                    // Premultiplied BGRA for clean alpha blending on Windows 11 taskbar.
+                    let a_f = alpha as f32 / 255.0;
+                    bgra[idx] = (b as f32 * a_f).round() as u8;
+                    bgra[idx + 1] = (g as f32 * a_f).round() as u8;
+                    bgra[idx + 2] = (r as f32 * a_f).round() as u8;
+                    bgra[idx + 3] = alpha;
                 }
+            } else {
+                // Mark transparent pixels in 1-bit AND mask.
+                let byte_idx = (y as usize) * row_mask_bytes + (x as usize) / 8;
+                mask_bytes[byte_idx] |= 0x80 >> (x % 8);
             }
         }
     }
 
-    let mask_bytes = vec![0u8; ((SIZE * SIZE) / 8) as usize];
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIZE,
+            biHeight: -SIZE, // Top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
     unsafe {
-        let color_bmp = CreateBitmap(SIZE, SIZE, 1, 32, Some(bgra.as_ptr().cast()));
+        let hdc = CreateCompatibleDC(None);
+        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
+        let color_bmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            .map_err(|e| format!("创建 32-bit DIB 托盘位图失败: {e}"))?;
+        if !bits_ptr.is_null() {
+            copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, bgra.len());
+        }
         let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr().cast()));
         let info = ICONINFO {
             fIcon: true.into(),
@@ -360,6 +458,7 @@ fn create_circle_icon(r: u8, g: u8, b: u8) -> Result<HICON, String> {
         let icon = CreateIconIndirect(&info).map_err(|e| format!("创建托盘图标失败: {e}"));
         let _ = DeleteObject(HGDIOBJ(color_bmp.0));
         let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        let _ = DeleteDC(hdc);
         icon
     }
 }

@@ -165,6 +165,22 @@ impl HudWindow {
         );
     }
 
+    pub fn show_ready(&self, hotkey_label: &str, backend_label: &str, already_running: bool) {
+        let prefix = if already_running {
+            "已在运行"
+        } else {
+            "已就绪"
+        };
+        self.update_and_show(
+            HudDisplay {
+                dot_rgb: rgb(56, 189, 248),
+                text: format!("{prefix} · {hotkey_label}开关 [{backend_label}]（托盘可配置）"),
+                level: None,
+            },
+            Some(3000),
+        );
+    }
+
     pub fn show_done(&self, preview: &str) {
         if !self.enabled {
             return;

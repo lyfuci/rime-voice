@@ -22,7 +22,7 @@
 
 ### 方式 A：PowerShell 一行自动安装（推荐）
 
-自动下载最新 Release、校验 SHA256、安装到 `%LOCALAPPDATA%\Programs\rime-voice\rime-voice.exe`、拉取默认离线模型并运行自检：
+自动下载最新 Release、校验 SHA256、安装到 `%LOCALAPPDATA%\Programs\rime-voice\rime-voice.exe`、拉取默认离线模型、运行自检并自动启动（启动时底部会弹出 3 秒「已就绪」浮窗提示，右下角出现蓝色麦克风托盘图标；Win11 可能折叠在 `^` 区域内，可拖出常驻）：
 
 ```powershell
 irm https://raw.githubusercontent.com/lyfuci/rime-voice/main/scripts/install.ps1 | iex
@@ -48,6 +48,19 @@ irm https://raw.githubusercontent.com/lyfuci/rime-voice/main/scripts/install.ps1
 - **右键 / 左键托盘图标**：热切识别后端、语言（自动 / 中文 / English / 日本語）、开关 LLM 润色、打开配置与热词表、设置开机自启
 
 ## 配置说明
+
+### 推荐：图形配置向导（一键套用服务商预设）
+
+不用手改 TOML——右键/左键托盘图标点击 **「图形配置向导（浏览器打开）...」**（或在命令行运行 `rime-voice.exe config`），即可在本地浏览器页面里：
+
+- 一键切换并预填常用服务商：**本地离线 SenseVoice**、**本机 GPUStack (`qwen3-asr`)**、**Google AI Studio (`Gemini 2.5 Flash`)**、**OpenAI 官方**、**Groq (`Whisper Turbo`)**、**硅基流动 (国内直连)**；
+- 附带各家 API Key 获取直达链接与实时填写状态提示；
+- 一键配置可选 **LLM 润色** 与直接编辑 **热词纠错表 (`hotwords.tsv`)**；
+- 点击 **「测试当前后端」** 立刻验证模型或 API Key 连通性，点击 **「保存并立即生效」** 自动热重载托盘程序。
+
+> 配置向导仅监听本机随机端口 `127.0.0.1:<随机端口>` 且带一次性会话 Token 保护，不对外暴露。
+
+### 手动编辑配置文件
 
 配置文件位于 `%APPDATA%\rime-voice\config.toml`（首次运行自动生成）：
 

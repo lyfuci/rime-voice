@@ -1,6 +1,7 @@
 pub mod asr;
 pub mod audio_util;
 pub mod config;
+pub mod config_ui;
 pub mod hotkey;
 pub mod model_download;
 pub mod platform;
