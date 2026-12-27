@@ -18,6 +18,8 @@
 
 ## 快速开始（Windows）
 
+从 [Releases](https://github.com/lyfuci/rime-voice/releases) 下载 `rime-voice-windows-x64.exe`（可重命名为 `rime-voice.exe` 放到任意本地目录）。
+
 ### 1. 下载默认离线小模型（可选，若只用 GPUStack / OpenAI / Gemini 可跳过）
 
 ```powershell

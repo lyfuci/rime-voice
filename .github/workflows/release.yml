@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build single-file static Windows release binary
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=/DEFAULTLIB:libcmt.lib -C link-arg=/NODEFAULTLIB:msvcrt.lib"
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Package asset and SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\rime-voice.exe dist\rime-voice-windows-x64.exe
+          .\dist\rime-voice-windows-x64.exe doctor
+          $hash = (Get-FileHash -Algorithm SHA256 dist\rime-voice-windows-x64.exe).Hash.ToLower()
+          "$hash  rime-voice-windows-x64.exe" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create "$tag" `
+            dist\rime-voice-windows-x64.exe `
+            dist\SHA256SUMS.txt `
+            --title "rime-voice $tag" `
+            --generate-notes
