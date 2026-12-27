@@ -1,0 +1,49 @@
+#[cfg(windows)]
+pub mod windows;
+
+use std::path::PathBuf;
+
+pub fn list_input_devices() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows::audio::list_input_devices()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn default_input_device_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        cpal::default_host()
+            .default_input_device()
+            .and_then(|d| d.name().ok())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::run_daemon(config_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_path;
+        Err("全局热键托盘守护模式当前仅支持 Windows；在 Linux/WSL 下可使用 `doctor` / `transcribe` / `download-model` 子命令。".to_string())
+    }
+}
+
+#[cfg(windows)]
+pub fn attach_parent_console_if_needed() {
+    windows::attach_parent_console_if_needed();
+}
+
+#[cfg(not(windows))]
+pub fn attach_parent_console_if_needed() {}

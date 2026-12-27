@@ -1,0 +1,599 @@
+pub mod audio;
+pub mod autostart;
+pub mod hotkey_win;
+pub mod hud;
+pub mod inject;
+pub mod sound;
+pub mod tray;
+
+use crate::asr::{AsrManager, AsrRequest};
+use crate::audio_util::AudioClip;
+use crate::config::{
+    load_or_init, resolve_hotwords_path, save_config, AppConfig, InjectMode, Language,
+};
+use crate::hotkey::HotkeyAction;
+use crate::polish::polish_text;
+use crate::postprocess::HotwordReplacer;
+use crate::state::{AppEffect, AppEvent, AppPhase, SessionMachine};
+use audio::ActiveRecording;
+use hotkey_win::GlobalHotkeyHook;
+use hud::HudWindow;
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+use tray::{TrayCommand, TrayController, TrayIconState, WM_TRAY_CALLBACK};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+use windows::Win32::System::Console::{
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+};
+
+const WM_APP_WAKE: u32 = WM_APP + 1;
+const RECORDING_TICK_TIMER_ID: usize = 2001;
+
+enum WorkerJob {
+    Transcribe {
+        cfg: AppConfig,
+        config_path: PathBuf,
+        replacer: HotwordReplacer,
+        clip: AudioClip,
+    },
+    Polish {
+        cfg: AppConfig,
+        raw_text: String,
+        hotwords: Vec<String>,
+    },
+    Inject {
+        text: String,
+        mode: InjectMode,
+        restore_clipboard: bool,
+    },
+    Shutdown,
+}
+
+enum UiNotice {
+    Hotkey(HotkeyAction),
+    TranscriptReady {
+        cleaned_text: String,
+        polish_enabled: bool,
+    },
+    TranscriptFailed(String),
+    PolishReady(String),
+    PolishFailed(String),
+    InjectFailed(String),
+}
+
+struct DaemonController {
+    hwnd: HWND,
+    config_path: PathBuf,
+    cfg: AppConfig,
+    replacer: HotwordReplacer,
+    machine: SessionMachine,
+    is_recording_flag: Arc<AtomicBool>,
+    live_level_bits: Arc<AtomicU32>,
+    active_recording: Option<(ActiveRecording, Instant)>,
+    hud: HudWindow,
+    tray: TrayController,
+    rx: mpsc::Receiver<UiNotice>,
+    worker_tx: mpsc::Sender<WorkerJob>,
+}
+
+thread_local! {
+    static DAEMON: RefCell<Option<DaemonController>> = const { RefCell::new(None) };
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Attaches to the parent console when running CLI subcommands from a `windows_subsystem = "windows"` build,
+/// without breaking redirected pipes (such as WSL invocation).
+pub fn attach_parent_console_if_needed() {
+    unsafe {
+        if let Ok(stdout) = GetStdHandle(STD_OUTPUT_HANDLE) {
+            if GetFileType(stdout) == FILE_TYPE_UNKNOWN {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+
+struct SingleInstanceGuard {
+    _handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    fn acquire() -> Result<Self, String> {
+        let name = to_wide("Local\\RimeVoiceSingleInstanceMutex");
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()))
+                .map_err(|e| format!("创建单实例互斥锁失败: {e}"))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                return Err("rime-voice 已在运行中（请查看右下角系统托盘图标）。".to_string());
+            }
+            Ok(Self { _handle: handle })
+        }
+    }
+}
+
+pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
+    let _single_instance = SingleInstanceGuard::acquire()?;
+    let cfg = load_or_init(&config_path)?;
+    let hw_path = resolve_hotwords_path(&cfg, &config_path);
+    let replacer = HotwordReplacer::load_file(&hw_path).unwrap_or_default();
+
+    let class_name = to_wide("RimeVoiceDaemonControllerClass");
+    let hinstance =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW 失败: {e}"))?;
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(daemon_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .map_err(|e| format!("创建隐藏消息窗口失败: {e}"))?
+    };
+
+    let (ui_tx, ui_rx) = mpsc::channel::<UiNotice>();
+    let (worker_tx, worker_rx) = mpsc::channel::<WorkerJob>();
+    let hwnd_raw = hwnd.0 as isize;
+
+    let wake_ui = {
+        let tx = ui_tx.clone();
+        move |notice: UiNotice| {
+            let _ = tx.send(notice);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    };
+
+    // Dedicated background worker keeps all ONNX/HTTP/SendInput off the keyboard-hook UI thread.
+    let worker_wake = wake_ui.clone();
+    let worker_handle = thread::spawn(move || {
+        let asr_manager = AsrManager::new();
+        while let Ok(job) = worker_rx.recv() {
+            match job {
+                WorkerJob::Transcribe {
+                    cfg,
+                    config_path,
+                    replacer,
+                    clip,
+                } => {
+                    let req = AsrRequest {
+                        audio: clip,
+                        language: cfg.general.language,
+                        hotwords: replacer.prompt_hints(40),
+                    };
+                    match asr_manager.transcribe(&cfg, &config_path, None, &req) {
+                        Ok(res) => {
+                            let cleaned = replacer.apply(&res.text);
+                            worker_wake(UiNotice::TranscriptReady {
+                                cleaned_text: cleaned,
+                                polish_enabled: cfg.polish.enabled,
+                            });
+                        }
+                        Err(err) => {
+                            worker_wake(UiNotice::TranscriptFailed(err));
+                        }
+                    }
+                }
+                WorkerJob::Polish {
+                    cfg,
+                    raw_text,
+                    hotwords,
+                } => match polish_text(&cfg.polish, &raw_text, cfg.general.language, &hotwords) {
+                    Ok(polished) => worker_wake(UiNotice::PolishReady(polished)),
+                    Err(err) => worker_wake(UiNotice::PolishFailed(err)),
+                },
+                WorkerJob::Inject {
+                    text,
+                    mode,
+                    restore_clipboard,
+                } => {
+                    if let Err(err) = inject::inject_text(&text, mode, restore_clipboard) {
+                        worker_wake(UiNotice::InjectFailed(err));
+                    }
+                }
+                WorkerJob::Shutdown => break,
+            }
+        }
+    });
+
+    let is_recording_flag = Arc::new(AtomicBool::new(false));
+    let hook_wake = wake_ui.clone();
+    let _hook =
+        GlobalHotkeyHook::install(&cfg.hotkey, Arc::clone(&is_recording_flag), move |action| {
+            hook_wake(UiNotice::Hotkey(action));
+        })?;
+
+    let hud = HudWindow::create(cfg.ui.show_hud)?;
+    let tray = TrayController::install(hwnd, cfg.hotkey.trigger.display_zh())?;
+    let machine = SessionMachine::new(Duration::from_millis(cfg.audio.min_duration_ms));
+
+    DAEMON.with(|slot| {
+        *slot.borrow_mut() = Some(DaemonController {
+            hwnd,
+            config_path,
+            cfg,
+            replacer,
+            machine,
+            is_recording_flag,
+            live_level_bits: Arc::new(AtomicU32::new(0)),
+            active_recording: None,
+            hud,
+            tray,
+            rx: ui_rx,
+            worker_tx: worker_tx.clone(),
+        });
+    });
+
+    // Standard Win32 message loop drives WH_KEYBOARD_LL, Tray, HUD, and timers.
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    let _ = worker_tx.send(WorkerJob::Shutdown);
+    DAEMON.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    let _ = worker_handle.join();
+    Ok(())
+}
+
+impl DaemonController {
+    fn drain_notices(&mut self) {
+        let notices: Vec<UiNotice> = self.rx.try_iter().collect();
+        for notice in notices {
+            match notice {
+                UiNotice::Hotkey(HotkeyAction::ToggleRecording) => {
+                    self.dispatch_event(AppEvent::ToggleHotkey);
+                }
+                UiNotice::Hotkey(HotkeyAction::CancelRecording) => {
+                    self.dispatch_event(AppEvent::CancelHotkey);
+                }
+                UiNotice::TranscriptReady {
+                    cleaned_text,
+                    polish_enabled,
+                } => {
+                    self.dispatch_event(AppEvent::TranscriptReady {
+                        cleaned_text,
+                        polish_enabled,
+                    });
+                }
+                UiNotice::TranscriptFailed(error) => {
+                    self.dispatch_event(AppEvent::TranscriptFailed { error });
+                }
+                UiNotice::PolishReady(text) => {
+                    self.dispatch_event(AppEvent::PolishReady { text });
+                }
+                UiNotice::PolishFailed(error) => {
+                    self.dispatch_event(AppEvent::PolishFailed { error });
+                }
+                UiNotice::InjectFailed(error) => {
+                    sound::play_cue(crate::state::AudioCue::Error, self.cfg.ui.play_sound);
+                    self.hud.show_error(&error);
+                }
+            }
+        }
+    }
+
+    fn on_recording_tick(&mut self) {
+        if let Some((_, started_at)) = &self.active_recording {
+            let elapsed = started_at.elapsed();
+            let max_sec = self.cfg.audio.max_duration_sec.max(5);
+            if elapsed >= Duration::from_secs(max_sec) {
+                self.dispatch_event(AppEvent::MaxDurationReached);
+                return;
+            }
+            let level = f32::from_bits(self.live_level_bits.load(Ordering::Relaxed));
+            self.hud.show_recording(
+                elapsed.as_secs(),
+                self.cfg.general.language.short_label(),
+                self.cfg.hotkey.trigger.display_zh(),
+                level,
+            );
+        }
+    }
+
+    fn dispatch_event(&mut self, event: AppEvent) {
+        let effects = self.machine.handle(event);
+        self.sync_phase_indicators();
+        for eff in effects {
+            self.execute_effect(eff);
+        }
+        self.sync_phase_indicators();
+    }
+
+    fn execute_effect(&mut self, effect: AppEffect) {
+        match effect {
+            AppEffect::PlayCue(cue) => {
+                sound::play_cue(cue, self.cfg.ui.play_sound);
+            }
+            AppEffect::StartCapture => {
+                let level_bits = Arc::clone(&self.live_level_bits);
+                level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                let cb = Arc::new(move |lv: f32| {
+                    level_bits.store(lv.to_bits(), Ordering::Relaxed);
+                });
+                match ActiveRecording::start(&self.cfg.audio.input_device, cb) {
+                    Ok(rec) => {
+                        self.active_recording = Some((rec, Instant::now()));
+                        unsafe {
+                            let _ = SetTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID, 60, None);
+                        }
+                    }
+                    Err(err) => {
+                        // Roll back phase if microphone failed to open.
+                        self.dispatch_event(AppEvent::CancelHotkey);
+                        sound::play_cue(crate::state::AudioCue::Error, self.cfg.ui.play_sound);
+                        self.hud.show_error(&err);
+                    }
+                }
+            }
+            AppEffect::StopCaptureAndSubmit => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID);
+                }
+                if let Some((rec, started_at)) = self.active_recording.take() {
+                    let duration = started_at.elapsed();
+                    let clip = rec.stop();
+                    let follow_effects =
+                        self.machine.handle(AppEvent::RecordingStopped { duration });
+                    let entered_transcribing =
+                        matches!(self.machine.phase(), AppPhase::Transcribing);
+                    for fe in follow_effects {
+                        self.execute_effect(fe);
+                    }
+                    if entered_transcribing {
+                        let _ = self.worker_tx.send(WorkerJob::Transcribe {
+                            cfg: self.cfg.clone(),
+                            config_path: self.config_path.clone(),
+                            replacer: self.replacer.clone(),
+                            clip,
+                        });
+                    }
+                }
+            }
+            AppEffect::StopCaptureDiscard => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID);
+                }
+                if let Some((rec, _)) = self.active_recording.take() {
+                    rec.discard();
+                }
+            }
+            AppEffect::RunPolish(raw_text) => {
+                let _ = self.worker_tx.send(WorkerJob::Polish {
+                    cfg: self.cfg.clone(),
+                    raw_text,
+                    hotwords: self.replacer.prompt_hints(40),
+                });
+            }
+            AppEffect::InjectText(text) => {
+                let _ = self.worker_tx.send(WorkerJob::Inject {
+                    text,
+                    mode: self.cfg.general.inject_mode,
+                    restore_clipboard: self.cfg.general.restore_clipboard,
+                });
+            }
+            AppEffect::ShowHudRecording => {
+                self.hud.show_recording(
+                    0,
+                    self.cfg.general.language.short_label(),
+                    self.cfg.hotkey.trigger.display_zh(),
+                    0.0,
+                );
+            }
+            AppEffect::ShowHudTranscribing => {
+                self.hud
+                    .show_transcribing(self.cfg.asr.active_backend.short_label());
+            }
+            AppEffect::ShowHudPolishing => {
+                self.hud.show_polishing();
+            }
+            AppEffect::ShowHudDone(preview) => {
+                self.hud.show_done(&preview);
+            }
+            AppEffect::ShowHudEmpty => {
+                self.hud.show_empty();
+            }
+            AppEffect::ShowHudError(err) => {
+                self.hud.show_error(&err);
+            }
+            AppEffect::HideHud => {
+                self.hud.hide();
+            }
+        }
+    }
+
+    fn sync_phase_indicators(&self) {
+        self.is_recording_flag
+            .store(self.machine.is_recording(), Ordering::Relaxed);
+        let (icon_state, tip) = match self.machine.phase() {
+            AppPhase::Idle => (
+                TrayIconState::Idle,
+                format!(
+                    "rime-voice 就绪 [{} | {}]（{} 开关）",
+                    self.cfg.asr.active_backend.short_label(),
+                    self.cfg.general.language.short_label(),
+                    self.cfg.hotkey.trigger.display_zh()
+                ),
+            ),
+            AppPhase::Recording => (
+                TrayIconState::Recording,
+                format!(
+                    "rime-voice 录音中…（{} 结束）",
+                    self.cfg.hotkey.trigger.display_zh()
+                ),
+            ),
+            AppPhase::Transcribing => (TrayIconState::Busy, "rime-voice 正在识别…".to_string()),
+            AppPhase::Polishing { .. } => (TrayIconState::Busy, "rime-voice 正在润色…".to_string()),
+        };
+        self.tray.set_state(icon_state, &tip);
+    }
+
+    fn phase_label(&self) -> &'static str {
+        match self.machine.phase() {
+            AppPhase::Idle => "就绪",
+            AppPhase::Recording => "录音中",
+            AppPhase::Transcribing => "识别中",
+            AppPhase::Polishing { .. } => "润色中",
+        }
+    }
+
+    fn handle_tray_click(&mut self) {
+        let autostart_on = autostart::is_enabled();
+        let Some(cmd) = self
+            .tray
+            .show_context_menu(&self.cfg, autostart_on, self.phase_label())
+        else {
+            return;
+        };
+        match cmd {
+            TrayCommand::SelectBackend(kind) => {
+                self.cfg.asr.active_backend = kind;
+                let _ = save_config(&self.config_path, &self.cfg);
+                self.sync_phase_indicators();
+            }
+            TrayCommand::SelectLanguage(lang) => {
+                self.cfg.general.language = lang;
+                let _ = save_config(&self.config_path, &self.cfg);
+                self.sync_phase_indicators();
+            }
+            TrayCommand::TogglePolish => {
+                self.cfg.polish.enabled = !self.cfg.polish.enabled;
+                let _ = save_config(&self.config_path, &self.cfg);
+            }
+            TrayCommand::ToggleHud => {
+                self.cfg.ui.show_hud = !self.cfg.ui.show_hud;
+                self.hud.set_enabled(self.cfg.ui.show_hud);
+                let _ = save_config(&self.config_path, &self.cfg);
+            }
+            TrayCommand::ToggleSound => {
+                self.cfg.ui.play_sound = !self.cfg.ui.play_sound;
+                let _ = save_config(&self.config_path, &self.cfg);
+            }
+            TrayCommand::ToggleAutostart => {
+                let target = !autostart_on;
+                if let Err(err) = autostart::set_enabled(target) {
+                    self.hud.show_error(&err);
+                }
+            }
+            TrayCommand::OpenConfig => {
+                tray::open_path_in_shell(&self.config_path);
+            }
+            TrayCommand::OpenHotwords => {
+                let path = resolve_hotwords_path(&self.cfg, &self.config_path);
+                tray::open_path_in_shell(&path);
+            }
+            TrayCommand::ReloadConfig => match load_or_init(&self.config_path) {
+                Ok(new_cfg) => {
+                    let hw_path = resolve_hotwords_path(&new_cfg, &self.config_path);
+                    self.replacer = HotwordReplacer::load_file(&hw_path).unwrap_or_default();
+                    GlobalHotkeyHook::update_config(&new_cfg.hotkey);
+                    self.machine.set_min_record_duration(Duration::from_millis(
+                        new_cfg.audio.min_duration_ms,
+                    ));
+                    self.hud.set_enabled(new_cfg.ui.show_hud);
+                    self.cfg = new_cfg;
+                    self.sync_phase_indicators();
+                    self.hud.show_done("已重新加载配置与热词");
+                }
+                Err(err) => {
+                    self.hud.show_error(&err);
+                }
+            },
+            TrayCommand::Exit => unsafe {
+                PostQuitMessage(0);
+            },
+        }
+    }
+}
+
+unsafe extern "system" fn daemon_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_WAKE => {
+            DAEMON.with(|slot| {
+                if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                    ctrl.drain_notices();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == RECORDING_TICK_TIMER_ID => {
+            DAEMON.with(|slot| {
+                if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                    ctrl.on_recording_tick();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRAY_CALLBACK => {
+            let event = lparam.0 as u32;
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                DAEMON.with(|slot| {
+                    if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                        ctrl.handle_tray_click();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_lang_copy(_: Language) {}
