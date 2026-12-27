@@ -1,5 +1,7 @@
+use crate::asr::gemini::{extract_candidate_text, GeminiAsr, GeminiResponse};
 use crate::config::{resolve_secret, Language, PolishConfig, PolishProvider};
-use reqwest::blocking::Client;
+use crate::net::build_http_client;
+use crate::postprocess::strip_thinking_blocks;
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
@@ -17,26 +19,6 @@ struct OpenAiChoice {
 #[derive(Deserialize)]
 struct OpenAiMessage {
     content: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GeminiResp {
-    candidates: Option<Vec<GeminiCand>>,
-}
-
-#[derive(Deserialize)]
-struct GeminiCand {
-    content: Option<GeminiContent>,
-}
-
-#[derive(Deserialize)]
-struct GeminiContent {
-    parts: Option<Vec<GeminiPart>>,
-}
-
-#[derive(Deserialize)]
-struct GeminiPart {
-    text: Option<String>,
 }
 
 pub fn polish_text(
@@ -66,14 +48,10 @@ pub fn polish_text(
     }
 
     let timeout = Duration::from_secs(cfg.timeout_sec.clamp(2, 60));
-    let client = Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| format!("创建润色 HTTP 客户端失败: {e}"))?;
 
     match cfg.provider {
-        PolishProvider::OpenaiCompatible => polish_openai(&client, cfg, &sys_prompt, trimmed),
-        PolishProvider::Gemini => polish_gemini(&client, cfg, &sys_prompt, trimmed),
+        PolishProvider::OpenaiCompatible => polish_openai(cfg, &sys_prompt, trimmed, timeout),
+        PolishProvider::Gemini => polish_gemini(cfg, &sys_prompt, trimmed, timeout),
     }
 }
 
@@ -89,12 +67,13 @@ fn build_openai_chat_url(base_url: &str) -> String {
 }
 
 fn polish_openai(
-    client: &Client,
     cfg: &PolishConfig,
     sys_prompt: &str,
     text: &str,
+    timeout: Duration,
 ) -> Result<String, String> {
     let url = build_openai_chat_url(&cfg.base_url);
+    let client = build_http_client(&url, Some(timeout), Some(Duration::from_secs(5)))?;
     let payload = json!({
         "model": cfg.model.trim(),
         "temperature": 0.1,
@@ -120,24 +99,25 @@ fn polish_openai(
     }
     let parsed: OpenAiChatResp =
         serde_json::from_str(&body).map_err(|e| format!("解析润色 JSON 失败: {e}"))?;
-    let out = parsed
+    let raw_out = parsed
         .choices
         .into_iter()
         .next()
         .and_then(|c| c.message.content)
         .unwrap_or_default();
-    Ok(out.trim().to_string())
+    Ok(strip_thinking_blocks(&raw_out))
 }
 
 fn polish_gemini(
-    client: &Client,
     cfg: &PolishConfig,
     sys_prompt: &str,
     text: &str,
+    timeout: Duration,
 ) -> Result<String, String> {
     let api_key = resolve_secret(&cfg.api_key, &cfg.api_key_env)
         .ok_or_else(|| format!("Gemini 润色未配置 API Key（{}）", cfg.api_key_env))?;
-    let url = crate::asr::gemini::GeminiAsr::build_endpoint_url(&cfg.base_url, &cfg.model);
+    let url = GeminiAsr::build_endpoint_url(&cfg.base_url, &cfg.model);
+    let client = build_http_client(&url, Some(timeout), Some(Duration::from_secs(5)))?;
     let payload = json!({
         "system_instruction": {
             "parts": [{ "text": sys_prompt }]
@@ -146,9 +126,7 @@ fn polish_gemini(
             "role": "user",
             "parts": [{ "text": text }]
         }],
-        "generationConfig": {
-            "temperature": 0.1
-        }
+        "generationConfig": GeminiAsr::generation_config_for(&cfg.model, 0.1)
     });
 
     let resp = client
@@ -165,21 +143,9 @@ fn polish_gemini(
         let snippet: String = body.chars().take(200).collect();
         return Err(format!("Gemini 润色返回 HTTP {status}: {snippet}"));
     }
-    let parsed: GeminiResp =
+    let parsed: GeminiResponse =
         serde_json::from_str(&body).map_err(|e| format!("解析 Gemini 润色 JSON 失败: {e}"))?;
-    let out = parsed
-        .candidates
-        .unwrap_or_default()
-        .into_iter()
-        .next()
-        .and_then(|c| c.content)
-        .and_then(|c| c.parts)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|p| p.text)
-        .collect::<Vec<_>>()
-        .join("");
-    Ok(out.trim().to_string())
+    Ok(strip_thinking_blocks(&extract_candidate_text(parsed)))
 }
 
 #[cfg(test)]
@@ -190,7 +156,7 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn openai_polish_round_trip() {
+    fn openai_polish_strips_qwen_think_block() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -222,7 +188,7 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            let body = r#"{"choices":[{"message":{"content":"帮我打开 Claude Code。"}}]}"#;
+            let body = r#"{"choices":[{"message":{"content":"<think>用户想打开 Claude Code</think>\n帮我打开 Claude Code。"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),

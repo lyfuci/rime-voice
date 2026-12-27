@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +28,10 @@ impl HotkeyKind {
             Self::F8 => "F8",
             Self::F9 => "F9",
         }
+    }
+
+    pub fn is_modifier(self) -> bool {
+        matches!(self, Self::RightAlt | Self::LeftAlt | Self::RightCtrl)
     }
 
     pub fn is_alt(self) -> bool {
@@ -343,7 +351,7 @@ impl Default for GeminiConfig {
     fn default() -> Self {
         Self {
             base_url: "https://generativelanguage.googleapis.com".to_string(),
-            model: "gemini-2.5-flash".to_string(),
+            model: "gemini-flash-latest".to_string(),
             api_key: String::new(),
             api_key_env: "GEMINI_API_KEY".to_string(),
             timeout_sec: 30,
@@ -372,8 +380,8 @@ impl Default for PolishConfig {
             base_url: "http://127.0.0.1/v1".to_string(),
             model: "qwen3".to_string(),
             api_key: String::new(),
-            api_key_env: "OPENAI_API_KEY".to_string(),
-            timeout_sec: 8,
+            api_key_env: "GPUSTACK_API_KEY".to_string(),
+            timeout_sec: 12,
             system_prompt: default_polish_prompt().to_string(),
         }
     }
@@ -416,25 +424,39 @@ pub fn default_config_path() -> PathBuf {
 }
 
 pub fn resolve_hotwords_path(cfg: &AppConfig, config_file: &Path) -> PathBuf {
+    let base_dir = config_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(config_dir);
     let trimmed = cfg.general.hotwords_file.trim();
     if !trimmed.is_empty() {
-        return PathBuf::from(trimmed);
+        let p = Path::new(trimmed);
+        return if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        };
     }
-    config_file
-        .parent()
-        .map(|p| p.join("hotwords.tsv"))
-        .unwrap_or_else(|| config_dir().join("hotwords.tsv"))
+    base_dir.join("hotwords.tsv")
 }
 
 pub fn resolve_model_dir(cfg: &AppConfig, config_file: &Path) -> PathBuf {
+    let base_dir = config_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(config_dir);
     let trimmed = cfg.asr.local_sensevoice.model_dir.trim();
     if !trimmed.is_empty() {
-        return PathBuf::from(trimmed);
+        let p = Path::new(trimmed);
+        return if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        };
     }
-    config_file
-        .parent()
-        .map(|p| p.join("models").join("sense-voice-small"))
-        .unwrap_or_else(|| config_dir().join("models").join("sense-voice-small"))
+    base_dir.join("models").join("sense-voice-small")
 }
 
 pub fn resolve_secret(direct: &str, env_var: &str) -> Option<String> {
@@ -489,9 +511,11 @@ pub fn init_files(config_path: &Path, overwrite: bool) -> Result<(), String> {
     }
     let hotwords_path = config_path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.join("hotwords.tsv"))
         .unwrap_or_else(|| PathBuf::from("hotwords.tsv"));
-    if overwrite || !hotwords_path.exists() {
+    // Never clobber an existing user hotwords.tsv even on `init-config --force`.
+    if !hotwords_path.exists() {
         fs::write(&hotwords_path, default_hotwords_tsv())
             .map_err(|e| format!("写入默认热词表失败 ({}): {e}", hotwords_path.display()))?;
     }
@@ -499,7 +523,7 @@ pub fn init_files(config_path: &Path, overwrite: bool) -> Result<(), String> {
 }
 
 pub fn save_config(config_path: &Path, cfg: &AppConfig) -> Result<(), String> {
-    if let Some(parent) = config_path.parent() {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建配置目录失败 ({}): {e}", parent.display()))?;
     }
@@ -508,8 +532,35 @@ pub fn save_config(config_path: &Path, cfg: &AppConfig) -> Result<(), String> {
 # 热键默认 right_alt（可选：right_alt / left_alt / right_ctrl / caps_lock / f8 / f9）\n\
 # 后端可选：local_sensevoice（默认本地CPU离线）/ gpustack（本地 qwen3-asr）/ openai / gemini\n\
 # 语言可选：auto / zh / en / ja\n\n";
-    fs::write(config_path, format!("{header}{body}"))
-        .map_err(|e| format!("写入配置失败 ({}): {e}", config_path.display()))
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = config_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let tmp = config_path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+    fs::write(&tmp, format!("{header}{body}"))
+        .map_err(|e| format!("写入临时配置失败 ({}): {e}", tmp.display()))?;
+    // `std::fs::rename` replaces an existing destination atomically on both Unix (`rename(2)`)
+    // and Windows (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`). Never delete `config_path`
+    // first — retry briefly instead in case another thread or antivirus momentarily holds a handle.
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, config_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "写入配置失败 ({}): {}",
+        config_path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 #[cfg(test)]
@@ -553,5 +604,32 @@ model = "Qwen/Qwen3-ASR-1.7B"
             Some("sk-direct")
         );
         assert_eq!(resolve_secret("  ", "NON_EXISTENT_ENV_XYZ"), None);
+    }
+
+    #[test]
+    fn concurrent_save_config_preserves_valid_file() {
+        let dir = std::env::temp_dir().join(format!("rime_voice_save_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let p = cfg_path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        let mut cfg = AppConfig::default();
+                        cfg.audio.min_duration_ms = 200 + (i * 10 + j) as u64;
+                        save_config(&p, &cfg).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_cfg = load_or_init(&cfg_path).unwrap();
+        assert!(final_cfg.audio.min_duration_ms >= 200);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

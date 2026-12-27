@@ -71,16 +71,37 @@ enum Command {
     },
 }
 
+fn should_attach_console(args: &[String]) -> bool {
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--config" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--config=") {
+            i += 1;
+            continue;
+        }
+        if a == "run" {
+            return false;
+        }
+        // Any other subcommand or flag (--help / -h / --version / doctor / download-model / ...)
+        return true;
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let wants_console = args.len() > 1 && !matches!(args.get(1).map(|s| s.as_str()), Some("run"));
-    if wants_console {
+    if should_attach_console(&args) {
         platform::attach_parent_console_if_needed();
     }
 
     let cli = Cli::parse();
     let config_path = cli.config.unwrap_or_else(default_config_path);
 
+    let is_daemon = matches!(cli.command, None | Some(Command::Run));
     let res = match cli.command.unwrap_or(Command::Run) {
         Command::Run => platform::run_daemon(config_path),
         Command::Config => run_config_wizard(&config_path),
@@ -123,6 +144,9 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if is_daemon {
+                platform::show_startup_error(&err);
+            }
             eprintln!("错误：{err}");
             ExitCode::FAILURE
         }
@@ -133,6 +157,7 @@ fn run_config_wizard(config_path: &Path) -> Result<(), String> {
     let _ = load_or_init(config_path)?;
     let handle = config_ui::spawn_config_server(
         config_path.to_path_buf(),
+        std::sync::Arc::new(AsrManager::new()),
         std::sync::Arc::new(|| {
             platform::notify_running_daemon_reload();
         }),

@@ -1,6 +1,7 @@
 use crate::asr::{AsrBackend, AsrRequest, AsrResult};
 use crate::config::{resolve_secret, OpenAiCompatConfig};
-use reqwest::blocking::{multipart, Client};
+use crate::net::build_http_client;
+use reqwest::blocking::multipart;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,19 @@ impl OpenAiCompatAsr {
             format!("{trimmed}/audio/transcriptions")
         } else {
             format!("{trimmed}/v1/audio/transcriptions")
+        }
+    }
+
+    pub fn build_models_url(base_url: &str) -> String {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if let Some(prefix) = trimmed.strip_suffix("/audio/transcriptions") {
+            format!("{prefix}/models")
+        } else if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+            format!("{prefix}/models")
+        } else if trimmed.ends_with("/v1") || trimmed.ends_with("/v1-openai") {
+            format!("{trimmed}/models")
+        } else {
+            format!("{trimmed}/v1/models")
         }
     }
 }
@@ -66,10 +80,7 @@ impl AsrBackend for OpenAiCompatAsr {
         }
 
         let timeout = Duration::from_secs(self.cfg.timeout_sec.clamp(5, 180));
-        let client = Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+        let client = build_http_client(&endpoint, Some(timeout), Some(Duration::from_secs(10)))?;
 
         let mut builder = client.post(&endpoint).multipart(form);
         if let Some(secret) = resolve_secret(&self.cfg.api_key, &self.cfg.api_key_env) {
@@ -91,6 +102,12 @@ impl AsrBackend for OpenAiCompatAsr {
         })?;
 
         let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let body = resp
             .text()
             .map_err(|e| format!("读取 {} 响应体失败: {e}", self.label))?;
@@ -99,10 +116,7 @@ impl AsrBackend for OpenAiCompatAsr {
             return Err(format!("{} 返回 HTTP {}: {}", self.label, status, snippet));
         }
 
-        let text = match serde_json::from_str::<TranscriptionResponse>(&body) {
-            Ok(parsed) => parsed.text.trim().to_string(),
-            Err(_) => body.trim().to_string(),
-        };
+        let text = parse_transcription_body(self.label, &content_type, &body)?;
 
         Ok(AsrResult {
             text,
@@ -110,6 +124,20 @@ impl AsrBackend for OpenAiCompatAsr {
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
+}
+
+fn parse_transcription_body(label: &str, content_type: &str, body: &str) -> Result<String, String> {
+    if let Ok(parsed) = serde_json::from_str::<TranscriptionResponse>(body) {
+        return Ok(parsed.text.trim().to_string());
+    }
+    let trimmed = body.trim();
+    if content_type.starts_with("text/plain") {
+        return Ok(trimmed.to_string());
+    }
+    let snippet: String = trimmed.chars().take(180).collect();
+    Err(format!(
+        "{label} 返回了非预期响应（期望 JSON `{{\"text\": ...}}`，实际 Content-Type={content_type}）：{snippet}"
+    ))
 }
 
 #[cfg(test)]
@@ -138,6 +166,22 @@ mod tests {
         assert_eq!(
             OpenAiCompatAsr::build_endpoint_url("http://127.0.0.1/v1/audio/transcriptions"),
             "http://127.0.0.1/v1/audio/transcriptions"
+        );
+    }
+
+    #[test]
+    fn rejects_http_200_html_and_error_json() {
+        assert!(parse_transcription_body("gpustack", "text/html", "<html>502</html>").is_err());
+        assert!(parse_transcription_body(
+            "gpustack",
+            "application/json",
+            r#"{"error":{"message":"invalid key"}}"#
+        )
+        .is_err());
+        assert_eq!(
+            parse_transcription_body("gpustack", "text/plain; charset=utf-8", "  纯文本  ")
+                .unwrap(),
+            "纯文本"
         );
     }
 

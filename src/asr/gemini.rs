@@ -1,9 +1,9 @@
 use crate::asr::{AsrBackend, AsrRequest, AsrResult};
 use crate::config::{resolve_secret, GeminiConfig, Language};
+use crate::net::build_http_client;
 use base64::Engine;
-use reqwest::blocking::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 pub struct GeminiAsr {
@@ -11,23 +11,25 @@ pub struct GeminiAsr {
 }
 
 #[derive(Deserialize)]
-struct GeminiResponse {
-    candidates: Option<Vec<GeminiCandidate>>,
+pub(crate) struct GeminiResponse {
+    pub candidates: Option<Vec<GeminiCandidate>>,
 }
 
 #[derive(Deserialize)]
-struct GeminiCandidate {
-    content: Option<GeminiContent>,
+pub(crate) struct GeminiCandidate {
+    pub content: Option<GeminiContent>,
 }
 
 #[derive(Deserialize)]
-struct GeminiContent {
-    parts: Option<Vec<GeminiPart>>,
+pub(crate) struct GeminiContent {
+    pub parts: Option<Vec<GeminiPart>>,
 }
 
 #[derive(Deserialize)]
-struct GeminiPart {
-    text: Option<String>,
+pub(crate) struct GeminiPart {
+    pub text: Option<String>,
+    #[serde(default)]
+    pub thought: Option<bool>,
 }
 
 impl GeminiAsr {
@@ -42,6 +44,48 @@ impl GeminiAsr {
             format!("{base}/models/{model}:generateContent")
         } else {
             format!("{base}/v1beta/models/{model}:generateContent")
+        }
+    }
+
+    pub fn build_models_url(base_url: &str, page_token: Option<&str>) -> String {
+        let base = base_url.trim().trim_end_matches('/');
+        let root = if base.ends_with("/v1beta") || base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1beta/models")
+        };
+        if let Ok(mut url) = reqwest::Url::parse(&root) {
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("pageSize", "1000");
+                if let Some(tok) = page_token.map(str::trim).filter(|t| !t.is_empty()) {
+                    pairs.append_pair("pageToken", tok);
+                }
+            }
+            url.to_string()
+        } else {
+            format!("{root}?pageSize=1000")
+        }
+    }
+
+    pub(crate) fn generation_config_for(model: &str, temperature: f64) -> Value {
+        let normalized = model
+            .trim()
+            .trim_start_matches("models/")
+            .to_ascii_lowercase();
+        // Only Gemini 2.5 Flash supports `thinkingBudget: 0` (2.5 Pro rejects budget 0 with HTTP 400,
+        // and Gemini 3.x+ switched to `thinkingLevel`).
+        if normalized.starts_with("gemini-2.5-flash") {
+            json!({
+                "temperature": temperature,
+                "thinkingConfig": {
+                    "thinkingBudget": 0
+                }
+            })
+        } else {
+            json!({
+                "temperature": temperature
+            })
         }
     }
 
@@ -72,7 +116,7 @@ impl AsrBackend for GeminiAsr {
         let api_key =
             resolve_secret(&self.cfg.api_key, &self.cfg.api_key_env).ok_or_else(|| {
                 format!(
-                    "Gemini 后端未配置 API Key（可在 config.toml 填写 api_key 或设置环境变量 {}）",
+                    "Gemini 后端未配置 API Key（可在配置向导填写 api_key 或设置环境变量 {}）",
                     self.cfg.api_key_env
                 )
             })?;
@@ -98,16 +142,11 @@ impl AsrBackend for GeminiAsr {
                     }
                 ]
             }],
-            "generationConfig": {
-                "temperature": 0.0
-            }
+            "generationConfig": Self::generation_config_for(model, 0.0)
         });
 
         let timeout = Duration::from_secs(self.cfg.timeout_sec.clamp(5, 180));
-        let client = Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+        let client = build_http_client(&endpoint, Some(timeout), Some(Duration::from_secs(10)))?;
 
         let started = Instant::now();
         let resp = client
@@ -138,7 +177,7 @@ impl AsrBackend for GeminiAsr {
     }
 }
 
-fn extract_candidate_text(resp: GeminiResponse) -> String {
+pub(crate) fn extract_candidate_text(resp: GeminiResponse) -> String {
     let joined = resp
         .candidates
         .unwrap_or_default()
@@ -148,6 +187,7 @@ fn extract_candidate_text(resp: GeminiResponse) -> String {
         .and_then(|c| c.parts)
         .unwrap_or_default()
         .into_iter()
+        .filter(|p| p.thought != Some(true))
         .filter_map(|p| p.text)
         .collect::<Vec<_>>()
         .join("");
@@ -161,6 +201,47 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn filters_gemini_thought_parts_from_output() {
+        let raw = r#"{
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "Let me listen carefully to this Japanese audio...", "thought": true},
+                        {"text": "こんにちは Gemini"}
+                    ]
+                }
+            }]
+        }"#;
+        let parsed: GeminiResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(extract_candidate_text(parsed), "こんにちは Gemini");
+    }
+
+    #[test]
+    fn thinking_budget_set_only_for_gemini_2_5_flash() {
+        let g25f = GeminiAsr::generation_config_for("gemini-2.5-flash", 0.0);
+        assert_eq!(g25f["thinkingConfig"]["thinkingBudget"], 0);
+        let g25f_prefixed = GeminiAsr::generation_config_for("models/gemini-2.5-flash-lite", 0.0);
+        assert_eq!(g25f_prefixed["thinkingConfig"]["thinkingBudget"], 0);
+        // Gemini 2.5 Pro rejects thinkingBudget: 0 with HTTP 400.
+        let g25p = GeminiAsr::generation_config_for("gemini-2.5-pro", 0.0);
+        assert!(g25p.get("thinkingConfig").is_none());
+        let latest = GeminiAsr::generation_config_for("gemini-flash-latest", 0.0);
+        assert!(latest.get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn models_url_encodes_page_token() {
+        let url = GeminiAsr::build_models_url(
+            "https://generativelanguage.googleapis.com",
+            Some("abc+def/ghi=jkl&x=1"),
+        );
+        assert_eq!(
+            url,
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&pageToken=abc%2Bdef%2Fghi%3Djkl%26x%3D1"
+        );
+    }
 
     #[test]
     fn gemini_inline_wav_request_and_response() {
@@ -195,7 +276,7 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            let body = r#"{"candidates":[{"content":{"parts":[{"text":"こんにちは Gemini"}]}}]}"#;
+            let body = r#"{"candidates":[{"content":{"parts":[{"text":"思考中","thought":true},{"text":"こんにちは Gemini"}]}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -207,7 +288,7 @@ mod tests {
 
         let cfg = GeminiConfig {
             base_url: format!("http://{addr}"),
-            model: "gemini-2.5-flash".into(),
+            model: "gemini-flash-latest".into(),
             api_key: "gem-test-key".into(),
             api_key_env: String::new(),
             timeout_sec: 10,
@@ -225,9 +306,8 @@ mod tests {
         let captured = server.join().unwrap();
 
         assert_eq!(res.text, "こんにちは Gemini");
-        assert!(
-            captured.starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent HTTP/1.1")
-        );
+        assert!(captured
+            .starts_with("POST /v1beta/models/gemini-flash-latest:generateContent HTTP/1.1"));
         assert!(captured
             .to_ascii_lowercase()
             .contains("x-goog-api-key: gem-test-key"));
