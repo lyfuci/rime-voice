@@ -40,6 +40,24 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
 }
 
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        windows::tray::open_url_in_browser(url);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+    }
+}
+
+pub fn notify_running_daemon_reload() {
+    #[cfg(windows)]
+    {
+        windows::notify_running_daemon_reload();
+    }
+}
+
 #[cfg(windows)]
 pub fn attach_parent_console_if_needed() {
     windows::attach_parent_console_if_needed();

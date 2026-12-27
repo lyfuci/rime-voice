@@ -7,6 +7,7 @@ use rime_voice::config::{
     default_config_path, init_files, load_or_init, resolve_hotwords_path, resolve_model_dir,
     resolve_secret, BackendKind, Language,
 };
+use rime_voice::config_ui;
 use rime_voice::model_download::download_sensevoice_model;
 use rime_voice::platform;
 use rime_voice::polish::polish_text;
@@ -33,6 +34,8 @@ struct Cli {
 enum Command {
     /// 启动托盘常驻语音输入（无参数时的默认行为）
     Run,
+    /// 打开本地图形配置向导网页（含 Google AI Studio / GPUStack / OpenAI / Groq / 硅基流动 一键预设）
+    Config,
     /// 自检配置、热词表、模型文件与麦克风设备
     Doctor,
     /// 初始化默认 config.toml 与 hotwords.tsv
@@ -80,6 +83,7 @@ fn main() -> ExitCode {
 
     let res = match cli.command.unwrap_or(Command::Run) {
         Command::Run => platform::run_daemon(config_path),
+        Command::Config => run_config_wizard(&config_path),
         Command::InitConfig { force } => init_files(&config_path, force).map(|_| {
             println!("已生成配置：{}", config_path.display());
         }),
@@ -122,6 +126,22 @@ fn main() -> ExitCode {
             eprintln!("错误：{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run_config_wizard(config_path: &Path) -> Result<(), String> {
+    let _ = load_or_init(config_path)?;
+    let handle = config_ui::spawn_config_server(
+        config_path.to_path_buf(),
+        std::sync::Arc::new(|| {
+            platform::notify_running_daemon_reload();
+        }),
+    )?;
+    println!("图形配置向导已启动：{}", handle.url);
+    println!("浏览器中点击「保存并立即生效」会自动写入配置并通知托盘程序热重载；按 Ctrl+C 退出。");
+    platform::open_url(&handle.url);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }
 

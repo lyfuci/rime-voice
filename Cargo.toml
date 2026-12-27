@@ -1,6 +1,6 @@
 [package]
 name = "rime-voice"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight global voice input companion for Rime/Weasel and Windows apps (Right Alt toggle)"
 license = "MIT"

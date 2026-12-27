@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rime-voice 配置向导</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --card-hover: #273549;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-bg: rgba(56, 189, 248, 0.12);
+    --ok: #22c55e;
+    --err: #f87171;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 28px 20px 80px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 22px;
+  }
+  h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 10px; }
+  .badge {
+    font-size: 12px; padding: 2px 8px; border-radius: 999px;
+    background: var(--accent-bg); color: var(--accent); font-weight: 600;
+  }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 20px; margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; }
+  .presets {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 10px; margin-bottom: 16px;
+  }
+  .preset {
+    background: #141e30; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; cursor: pointer; text-align: left; color: var(--text);
+    transition: border-color .15s, background .15s;
+  }
+  .preset:hover { border-color: var(--accent); background: var(--card-hover); }
+  .preset.active { border-color: var(--accent); background: var(--accent-bg); box-shadow: 0 0 0 1px var(--accent); }
+  .preset .title { font-weight: 600; font-size: 14px; margin-bottom: 4px; }
+  .preset .desc { color: var(--muted); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  label.field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
+  label.field span.lbl { color: var(--text); font-weight: 500; display: flex; justify-content: space-between; gap: 8px; }
+  input[type=text], input[type=password], input[type=number], select, textarea {
+    width: 100%; background: #0b1220; color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 11px; font-size: 13px; font-family: inherit;
+  }
+  textarea { min-height: 120px; font-family: ui-monospace, Consolas, monospace; resize: vertical; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .checks { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 8px; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+  .check input { width: 16px; height: 16px; accent-color: var(--accent); }
+  .hint {
+    background: #132033; border-left: 3px solid var(--accent);
+    padding: 10px 12px; border-radius: 6px; font-size: 12.5px;
+    color: #cbd5e1; margin: 12px 0;
+  }
+  .hint a { color: var(--accent); }
+  .btn {
+    border: 1px solid var(--border); background: #1e293b; color: var(--text);
+    padding: 9px 16px; border-radius: 9px; font-size: 13.5px; font-weight: 600;
+    cursor: pointer; transition: opacity .15s, background .15s;
+  }
+  .btn:hover { background: #334155; }
+  .btn.primary { background: var(--accent); color: #082f49; border-color: var(--accent); }
+  .btn.primary:hover { opacity: .92; }
+  .btn.small { padding: 6px 10px; font-size: 12px; font-weight: 500; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .bar {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: rgba(15, 23, 42, 0.95); backdrop-filter: blur(8px);
+    border-top: 1px solid var(--border); padding: 12px 20px;
+  }
+  .bar-inner {
+    max-width: 920px; margin: 0 auto; display: flex; align-items: center;
+    justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .status { font-size: 13px; }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  .status.warn { color: var(--warn); }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>rime-voice 配置向导 <span class="badge" id="verBadge">v0.1.1</span></h1>
+      <div class="sub">可视化选择识别服务商、填写 Google AI Studio / GPUStack / OpenAI Key 与热词纠错，保存后立即热生效。</div>
+    </div>
+    <div class="mono" id="cfgPathLabel">加载中…</div>
+  </header>
+
+  <section class="card">
+    <h2>
+      <span>1. 选择语音识别后端（点击一键套用预设）</span>
+      <span class="mono" id="modelStatus"></span>
+    </h2>
+    <div class="presets" id="asrPresets"></div>
+    <div class="hint" id="asrGuide"></div>
+
+    <!-- Local SenseVoice fields -->
+    <div id="panel_local_sensevoice" class="grid hidden">
+      <label class="field">
+        <span class="lbl">模型目录（留空用默认目录）</span>
+        <input type="text" id="local_model_dir" placeholder="默认：%APPDATA%\rime-voice\models\sense-voice-small">
+      </label>
+      <label class="field">
+        <span class="lbl">CPU 线程数</span>
+        <input type="number" id="local_num_threads" min="1" max="16" value="4">
+      </label>
+      <div class="checks" style="grid-column: 1 / -1;">
+        <label class="check"><input type="checkbox" id="local_use_itn"> 启用逆文本规范化（ITN，自动转数字与标点）</label>
+      </div>
+    </div>
+
+    <!-- GPUStack fields -->
+    <div id="panel_gpustack" class="grid hidden">
+      <label class="field">
+        <span class="lbl">GPUStack API 地址 (base_url)</span>
+        <input type="text" id="gpustack_base_url" placeholder="http://127.0.0.1/v1">
+      </label>
+      <label class="field">
+        <span class="lbl">部署的模型名 (model)</span>
+        <input type="text" id="gpustack_model" placeholder="qwen3-asr 或 Qwen/Qwen3-ASR-1.7B">
+      </label>
+      <label class="field">
+        <span class="lbl">API Key（可选，留空读环境变量）<span id="gpustack_key_state" class="mono"></span></span>
+        <div class="row">
+          <input type="password" id="gpustack_api_key" placeholder="如服务端开启鉴权则填写，否则可留空">
+          <button type="button" class="btn small" onclick="togglePwd('gpustack_api_key')">显示</button>
+        </div>
+      </label>
+      <label class="field">
+        <span class="lbl">环境变量名兜底 (api_key_env)</span>
+        <input type="text" id="gpustack_api_key_env" placeholder="GPUSTACK_API_KEY">
+      </label>
+    </div>
+
+    <!-- OpenAI-compatible fields -->
+    <div id="panel_openai" class="grid hidden">
+      <label class="field">
+        <span class="lbl">API 地址 (base_url)</span>
+        <input type="text" id="openai_base_url" placeholder="https://api.openai.com/v1">
+      </label>
+      <label class="field">
+        <span class="lbl">模型名 (model)</span>
+        <input type="text" id="openai_model" placeholder="gpt-4o-mini-transcribe">
+      </label>
+      <label class="field">
+        <span class="lbl">API Key <span id="openai_key_state" class="mono"></span></span>
+        <div class="row">
+          <input type="password" id="openai_api_key" placeholder="sk-...（留空则读取右侧环境变量）">
+          <button type="button" class="btn small" onclick="togglePwd('openai_api_key')">显示</button>
+        </div>
+      </label>
+      <label class="field">
+        <span class="lbl">环境变量名兜底 (api_key_env)</span>
+        <input type="text" id="openai_api_key_env" placeholder="OPENAI_API_KEY">
+      </label>
+    </div>
+
+    <!-- Gemini / Google AI Studio fields -->
+    <div id="panel_gemini" class="grid hidden">
+      <label class="field">
+        <span class="lbl">Google AI Studio API Key <span id="gemini_key_state" class="mono"></span></span>
+        <div class="row">
+          <input type="password" id="gemini_api_key" placeholder="AIza...（从 aistudio.google.com/apikey 获取）">
+          <button type="button" class="btn small" onclick="togglePwd('gemini_api_key')">显示</button>
+        </div>
+      </label>
+      <label class="field">
+        <span class="lbl">Gemini 模型 (model)</span>
+        <input type="text" id="gemini_model" placeholder="gemini-2.5-flash">
+      </label>
+      <label class="field">
+        <span class="lbl">API 地址 (base_url，一般保持默认)</span>
+        <input type="text" id="gemini_base_url" placeholder="https://generativelanguage.googleapis.com">
+      </label>
+      <label class="field">
+        <span class="lbl">环境变量名兜底 (api_key_env)</span>
+        <input type="text" id="gemini_api_key_env" placeholder="GEMINI_API_KEY">
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>2. 热键、语言与交互体验</h2>
+    <div class="grid">
+      <label class="field">
+        <span class="lbl">录音开关热键（按一下开始 / 再按停止）</span>
+        <select id="hotkey_trigger">
+          <option value="right_alt">右 Alt（推荐默认）</option>
+          <option value="left_alt">左 Alt</option>
+          <option value="right_ctrl">右 Ctrl</option>
+          <option value="caps_lock">CapsLock</option>
+          <option value="f8">F8</option>
+          <option value="f9">F9</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="lbl">识别语言</span>
+        <select id="general_language">
+          <option value="auto">自动（中 / 英 / 日混说）</option>
+          <option value="zh">中文优先</option>
+          <option value="en">English</option>
+          <option value="ja">日本語</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="lbl">文字上屏方式</span>
+        <select id="general_inject_mode">
+          <option value="auto">自动（短句直接键入 / 长句剪贴板还原）</option>
+          <option value="clipboard">始终剪贴板粘贴并还原</option>
+          <option value="send_input">始终 Unicode 直接键入</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="lbl">指定麦克风关键字（留空跟随系统默认）</span>
+        <input type="text" id="audio_input_device" placeholder="留空自动选系统默认麦克风">
+      </label>
+    </div>
+    <div class="checks">
+      <label class="check"><input type="checkbox" id="ui_show_hud"> 显示浮动状态条</label>
+      <label class="check"><input type="checkbox" id="ui_play_sound"> 播放提示音</label>
+      <label class="check"><input type="checkbox" id="hotkey_cancel_esc"> 录音中按 Esc 取消</label>
+      <label class="check"><input type="checkbox" id="general_restore_clip"> 粘贴后还原原剪贴板内容</label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>3. 可选 LLM 润色（去口语词、补标点、纠同音错字）</span>
+      <label class="check" style="font-size:13px;"><input type="checkbox" id="polish_enabled"> 启用润色</label>
+    </h2>
+    <div class="row" style="flex-wrap:wrap; margin-bottom:12px;">
+      <span class="mono">一键套用润色预设：</span>
+      <button type="button" class="btn small" onclick="applyPolishPreset('gemini')">Google AI Studio (Gemini 2.5 Flash)</button>
+      <button type="button" class="btn small" onclick="applyPolishPreset('gpustack')">本机 GPUStack</button>
+      <button type="button" class="btn small" onclick="applyPolishPreset('openai')">OpenAI (gpt-4o-mini)</button>
+      <button type="button" class="btn small" onclick="applyPolishPreset('deepseek')">DeepSeek</button>
+    </div>
+    <div class="grid">
+      <label class="field">
+        <span class="lbl">接口协议</span>
+        <select id="polish_provider">
+          <option value="openai_compatible">OpenAI 兼容 (/v1/chat/completions)</option>
+          <option value="gemini">Google AI Studio (Gemini)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="lbl">Base URL</span>
+        <input type="text" id="polish_base_url" placeholder="http://127.0.0.1/v1">
+      </label>
+      <label class="field">
+        <span class="lbl">模型名</span>
+        <input type="text" id="polish_model" placeholder="qwen3 或 gemini-2.5-flash">
+      </label>
+      <label class="field">
+        <span class="lbl">API Key（留空读环境变量）</span>
+        <div class="row">
+          <input type="password" id="polish_api_key" placeholder="可复用 Google AI Studio / OpenAI Key">
+          <button type="button" class="btn small" onclick="togglePwd('polish_api_key')">显示</button>
+        </div>
+      </label>
+      <label class="field">
+        <span class="lbl">环境变量名兜底</span>
+        <input type="text" id="polish_api_key_env" placeholder="GEMINI_API_KEY / OPENAI_API_KEY">
+      </label>
+      <label class="field">
+        <span class="lbl">超时时间（秒，超时自动回退原始识别）</span>
+        <input type="number" id="polish_timeout_sec" min="2" max="60" value="8">
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>4. 自定义热词与同音纠错表（hotwords.tsv）</h2>
+    <div class="hint">
+      一行一条：<code>错词[Tab]正确词</code> 会在识别后自动替换；只写一个词（无 Tab）会作为热词提示传给 GPUStack / OpenAI / Gemini / LLM。
+    </div>
+    <textarea id="hotwords_text" spellcheck="false"></textarea>
+  </section>
+</div>
+
+<div class="bar">
+  <div class="bar-inner">
+    <div id="statusMsg" class="status">准备就绪</div>
+    <div class="row">
+      <button type="button" class="btn" id="btnTest" onclick="testBackend()">测试当前后端</button>
+      <button type="button" class="btn primary" id="btnSave" onclick="saveAll()">保存并立即生效</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+let CURRENT_CFG = null;
+let CURRENT_BACKEND = "local_sensevoice";
+
+const ASR_PRESETS = [
+  {
+    id: "local_sensevoice",
+    backend: "local_sensevoice",
+    title: "本地离线 SenseVoice",
+    desc: "免费离线、CPU 约 0.1s、支持中/英/日，不占显存",
+    guide: "默认离线小模型（约 228 MB），无需任何 API Key。若提示未下载，可在 PowerShell 执行一键安装脚本或 <code>rime-voice.exe download-model</code>。"
+  },
+  {
+    id: "gpustack",
+    backend: "gpustack",
+    title: "本机 GPUStack (qwen3-asr)",
+    desc: "直连本机 GPUStack 部署的 Qwen3-ASR",
+    guide: "只需确认本机 GPUStack 已启动并部署了 Speech-To-Text 类别的 Qwen3-ASR 模型；模型名需与 GPUStack 里一致（例如 <code>qwen3-asr</code> 或 <code>Qwen/Qwen3-ASR-1.7B</code>）。"
+  },
+  {
+    id: "gemini",
+    backend: "gemini",
+    title: "Google AI Studio (Gemini)",
+    desc: "原生音频理解，中英日混说与专名极准",
+    guide: '前往 <a href="https://aistudio.google.com/apikey" target="_blank">Google AI Studio (aistudio.google.com/apikey)</a> 点击「Create API key」复制 <code>AIza...</code> 填到下方即可，无需改 Base URL。',
+    fill: () => {
+      setVal("gemini_base_url", "https://generativelanguage.googleapis.com");
+      if (!val("gemini_model")) setVal("gemini_model", "gemini-2.5-flash");
+      setVal("gemini_api_key_env", "GEMINI_API_KEY");
+    }
+  },
+  {
+    id: "openai_official",
+    backend: "openai",
+    title: "OpenAI 官方",
+    desc: "gpt-4o-mini-transcribe / whisper-1",
+    guide: '前往 <a href="https://platform.openai.com/api-keys" target="_blank">platform.openai.com/api-keys</a> 生成 API Key 填入下方。',
+    fill: () => {
+      setVal("openai_base_url", "https://api.openai.com/v1");
+      setVal("openai_model", "gpt-4o-mini-transcribe");
+      setVal("openai_api_key_env", "OPENAI_API_KEY");
+    }
+  },
+  {
+    id: "groq",
+    backend: "openai",
+    title: "Groq (Whisper Turbo)",
+    desc: "极速免费额度，OpenAI 兼容协议",
+    guide: '前往 <a href="https://console.groq.com/keys" target="_blank">console.groq.com/keys</a> 获取 <code>gsk_...</code> API Key 填入下方。',
+    fill: () => {
+      setVal("openai_base_url", "https://api.groq.com/openai/v1");
+      setVal("openai_model", "whisper-large-v3-turbo");
+      setVal("openai_api_key_env", "GROQ_API_KEY");
+    }
+  },
+  {
+    id: "siliconflow",
+    backend: "openai",
+    title: "硅基流动 (国内直连)",
+    desc: "FunAudioLLM/SenseVoiceSmall，无需代理",
+    guide: '前往 <a href="https://cloud.siliconflow.cn/account/ak" target="_blank">cloud.siliconflow.cn</a> 生成 API Key 填入下方，国内直连无需代理。',
+    fill: () => {
+      setVal("openai_base_url", "https://api.siliconflow.cn/v1");
+      setVal("openai_model", "FunAudioLLM/SenseVoiceSmall");
+      setVal("openai_api_key_env", "SILICONFLOW_API_KEY");
+    }
+  }
+];
+
+function val(id) { return document.getElementById(id).value; }
+function setVal(id, v) { document.getElementById(id).value = v ?? ""; }
+function checked(id) { return document.getElementById(id).checked; }
+function setChecked(id, v) { document.getElementById(id).checked = !!v; }
+
+function togglePwd(id) {
+  const el = document.getElementById(id);
+  el.type = el.type === "password" ? "text" : "password";
+}
+
+function setStatus(msg, cls = "") {
+  const el = document.getElementById("statusMsg");
+  el.textContent = msg;
+  el.className = "status " + cls;
+}
+
+function renderPresets(activeId) {
+  const box = document.getElementById("asrPresets");
+  box.innerHTML = "";
+  for (const p of ASR_PRESETS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "preset" + (p.id === activeId ? " active" : "");
+    btn.innerHTML = `<div class="title">${p.title}</div><div class="desc">${p.desc}</div>`;
+    btn.onclick = () => selectPreset(p.id, true);
+    box.appendChild(btn);
+  }
+}
+
+function selectPreset(presetId, applyDefaults) {
+  const p = ASR_PRESETS.find(x => x.id === presetId) || ASR_PRESETS[0];
+  CURRENT_BACKEND = p.backend;
+  renderPresets(p.id);
+  document.getElementById("asrGuide").innerHTML = p.guide;
+  if (applyDefaults && p.fill) p.fill();
+
+  for (const b of ["local_sensevoice", "gpustack", "openai", "gemini"]) {
+    document.getElementById("panel_" + b).classList.toggle("hidden", b !== p.backend);
+  }
+}
+
+function applyPolishPreset(kind) {
+  setChecked("polish_enabled", true);
+  if (kind === "gemini") {
+    setVal("polish_provider", "gemini");
+    setVal("polish_base_url", "https://generativelanguage.googleapis.com");
+    setVal("polish_model", "gemini-2.5-flash");
+    setVal("polish_api_key_env", "GEMINI_API_KEY");
+    if (!val("polish_api_key") && val("gemini_api_key")) {
+      setVal("polish_api_key", val("gemini_api_key"));
+    }
+  } else if (kind === "gpustack") {
+    setVal("polish_provider", "openai_compatible");
+    setVal("polish_base_url", "http://127.0.0.1/v1");
+    setVal("polish_model", "qwen3");
+    setVal("polish_api_key_env", "GPUSTACK_API_KEY");
+  } else if (kind === "openai") {
+    setVal("polish_provider", "openai_compatible");
+    setVal("polish_base_url", "https://api.openai.com/v1");
+    setVal("polish_model", "gpt-4o-mini");
+    setVal("polish_api_key_env", "OPENAI_API_KEY");
+  } else if (kind === "deepseek") {
+    setVal("polish_provider", "openai_compatible");
+    setVal("polish_base_url", "https://api.deepseek.com/v1");
+    setVal("polish_model", "deepseek-chat");
+    setVal("polish_api_key_env", "DEEPSEEK_API_KEY");
+  }
+  setStatus("已套用润色预设，记得点右下角「保存并立即生效」", "ok");
+}
+
+function guessInitialPreset(cfg) {
+  const b = cfg.asr.active_backend;
+  if (b !== "openai") return b;
+  const u = (cfg.asr.openai.base_url || "").toLowerCase();
+  if (u.includes("groq.com")) return "groq";
+  if (u.includes("siliconflow")) return "siliconflow";
+  return "openai_official";
+}
+
+function collectConfig() {
+  const cfg = structuredClone(CURRENT_CFG);
+  cfg.asr.active_backend = CURRENT_BACKEND;
+
+  cfg.asr.local_sensevoice.model_dir = val("local_model_dir").trim();
+  cfg.asr.local_sensevoice.num_threads = parseInt(val("local_num_threads"), 10) || 4;
+  cfg.asr.local_sensevoice.use_itn = checked("local_use_itn");
+
+  cfg.asr.gpustack.base_url = val("gpustack_base_url").trim();
+  cfg.asr.gpustack.model = val("gpustack_model").trim();
+  cfg.asr.gpustack.api_key = val("gpustack_api_key").trim();
+  cfg.asr.gpustack.api_key_env = val("gpustack_api_key_env").trim();
+
+  cfg.asr.openai.base_url = val("openai_base_url").trim();
+  cfg.asr.openai.model = val("openai_model").trim();
+  cfg.asr.openai.api_key = val("openai_api_key").trim();
+  cfg.asr.openai.api_key_env = val("openai_api_key_env").trim();
+
+  cfg.asr.gemini.base_url = val("gemini_base_url").trim();
+  cfg.asr.gemini.model = val("gemini_model").trim();
+  cfg.asr.gemini.api_key = val("gemini_api_key").trim();
+  cfg.asr.gemini.api_key_env = val("gemini_api_key_env").trim();
+
+  cfg.hotkey.trigger = val("hotkey_trigger");
+  cfg.hotkey.cancel_with_escape = checked("hotkey_cancel_esc");
+  cfg.general.language = val("general_language");
+  cfg.general.inject_mode = val("general_inject_mode");
+  cfg.general.restore_clipboard = checked("general_restore_clip");
+  cfg.audio.input_device = val("audio_input_device").trim();
+  cfg.ui.show_hud = checked("ui_show_hud");
+  cfg.ui.play_sound = checked("ui_play_sound");
+
+  cfg.polish.enabled = checked("polish_enabled");
+  cfg.polish.provider = val("polish_provider");
+  cfg.polish.base_url = val("polish_base_url").trim();
+  cfg.polish.model = val("polish_model").trim();
+  cfg.polish.api_key = val("polish_api_key").trim();
+  cfg.polish.api_key_env = val("polish_api_key_env").trim();
+  cfg.polish.timeout_sec = parseInt(val("polish_timeout_sec"), 10) || 8;
+  return cfg;
+}
+
+async function loadState() {
+  const resp = await fetch(`/api/state?token=${encodeURIComponent(TOKEN)}`);
+  if (!resp.ok) throw new Error(await resp.text());
+  const data = await resp.json();
+  CURRENT_CFG = data.config;
+
+  document.getElementById("verBadge").textContent = "v" + data.version;
+  document.getElementById("cfgPathLabel").textContent = data.config_path;
+  document.getElementById("modelStatus").textContent = data.local_model_ready
+    ? "本地模型：已就绪"
+    : "本地模型：未下载";
+
+  setVal("local_model_dir", CURRENT_CFG.asr.local_sensevoice.model_dir);
+  setVal("local_num_threads", CURRENT_CFG.asr.local_sensevoice.num_threads);
+  setChecked("local_use_itn", CURRENT_CFG.asr.local_sensevoice.use_itn);
+
+  setVal("gpustack_base_url", CURRENT_CFG.asr.gpustack.base_url);
+  setVal("gpustack_model", CURRENT_CFG.asr.gpustack.model);
+  setVal("gpustack_api_key", CURRENT_CFG.asr.gpustack.api_key);
+  setVal("gpustack_api_key_env", CURRENT_CFG.asr.gpustack.api_key_env);
+  document.getElementById("gpustack_key_state").textContent = data.key_status.gpustack;
+
+  setVal("openai_base_url", CURRENT_CFG.asr.openai.base_url);
+  setVal("openai_model", CURRENT_CFG.asr.openai.model);
+  setVal("openai_api_key", CURRENT_CFG.asr.openai.api_key);
+  setVal("openai_api_key_env", CURRENT_CFG.asr.openai.api_key_env);
+  document.getElementById("openai_key_state").textContent = data.key_status.openai;
+
+  setVal("gemini_base_url", CURRENT_CFG.asr.gemini.base_url);
+  setVal("gemini_model", CURRENT_CFG.asr.gemini.model);
+  setVal("gemini_api_key", CURRENT_CFG.asr.gemini.api_key);
+  setVal("gemini_api_key_env", CURRENT_CFG.asr.gemini.api_key_env);
+  document.getElementById("gemini_key_state").textContent = data.key_status.gemini;
+
+  setVal("hotkey_trigger", CURRENT_CFG.hotkey.trigger);
+  setChecked("hotkey_cancel_esc", CURRENT_CFG.hotkey.cancel_with_escape);
+  setVal("general_language", CURRENT_CFG.general.language);
+  setVal("general_inject_mode", CURRENT_CFG.general.inject_mode);
+  setChecked("general_restore_clip", CURRENT_CFG.general.restore_clipboard);
+  setVal("audio_input_device", CURRENT_CFG.audio.input_device);
+  setChecked("ui_show_hud", CURRENT_CFG.ui.show_hud);
+  setChecked("ui_play_sound", CURRENT_CFG.ui.play_sound);
+
+  setChecked("polish_enabled", CURRENT_CFG.polish.enabled);
+  setVal("polish_provider", CURRENT_CFG.polish.provider);
+  setVal("polish_base_url", CURRENT_CFG.polish.base_url);
+  setVal("polish_model", CURRENT_CFG.polish.model);
+  setVal("polish_api_key", CURRENT_CFG.polish.api_key);
+  setVal("polish_api_key_env", CURRENT_CFG.polish.api_key_env);
+  setVal("polish_timeout_sec", CURRENT_CFG.polish.timeout_sec);
+
+  setVal("hotwords_text", data.hotwords_text);
+  selectPreset(guessInitialPreset(CURRENT_CFG), false);
+}
+
+async function saveAll() {
+  const btn = document.getElementById("btnSave");
+  btn.disabled = true;
+  setStatus("正在保存并通知程序热重载…");
+  try {
+    const payload = {
+      config: collectConfig(),
+      hotwords_text: val("hotwords_text")
+    };
+    const resp = await fetch(`/api/save?token=${encodeURIComponent(TOKEN)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      setStatus("保存失败：" + (data.error || resp.statusText), "err");
+    } else {
+      CURRENT_CFG = payload.config;
+      setStatus("✓ 已保存并立即生效！现在就可以按热键试试说话。", "ok");
+    }
+  } catch (e) {
+    setStatus("保存异常：" + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testBackend() {
+  const btn = document.getElementById("btnTest");
+  btn.disabled = true;
+  setStatus("正在用测试音频验证当前所选后端连通性…", "warn");
+  try {
+    const resp = await fetch(`/api/test-asr?token=${encodeURIComponent(TOKEN)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ config: collectConfig() })
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      setStatus("✕ 测试失败：" + (data.error || resp.statusText), "err");
+    } else {
+      setStatus(`✓ 后端 [${data.backend}] 连通正常（耗时 ${data.elapsed_ms}ms）`, "ok");
+    }
+  } catch (e) {
+    setStatus("✕ 测试请求失败：" + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+loadState().catch(e => setStatus("加载配置失败：" + e.message, "err"));
+</script>
+</body>
+</html>

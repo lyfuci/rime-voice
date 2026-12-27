@@ -11,6 +11,7 @@ use crate::audio_util::AudioClip;
 use crate::config::{
     load_or_init, resolve_hotwords_path, save_config, AppConfig, InjectMode, Language,
 };
+use crate::config_ui;
 use crate::hotkey::HotkeyAction;
 use crate::polish::polish_text;
 use crate::postprocess::HotwordReplacer;
@@ -38,13 +39,19 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, MSG, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
+const CONTROLLER_CLASS_NAME: &str = "RimeVoiceDaemonControllerClass";
 const WM_APP_WAKE: u32 = WM_APP + 1;
+const WM_APP_SHOW_READY: u32 = WM_APP + 2;
+const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 3;
 const RECORDING_TICK_TIMER_ID: usize = 2001;
+
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 enum WorkerJob {
     Transcribe {
@@ -89,6 +96,7 @@ struct DaemonController {
     active_recording: Option<(ActiveRecording, Instant)>,
     hud: HudWindow,
     tray: TrayController,
+    config_wizard_url: Option<String>,
     rx: mpsc::Receiver<UiNotice>,
     worker_tx: mpsc::Sender<WorkerJob>,
 }
@@ -113,6 +121,15 @@ pub fn attach_parent_console_if_needed() {
     }
 }
 
+pub fn notify_running_daemon_reload() {
+    let class_name = to_wide(CONTROLLER_CLASS_NAME);
+    unsafe {
+        if let Ok(existing) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
+            let _ = PostMessageW(Some(existing), WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 struct SingleInstanceGuard {
     _handle: HANDLE,
 }
@@ -124,6 +141,10 @@ impl SingleInstanceGuard {
             let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()))
                 .map_err(|e| format!("创建单实例互斥锁失败: {e}"))?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
+                let class_name = to_wide(CONTROLLER_CLASS_NAME);
+                if let Ok(existing) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
+                    let _ = PostMessageW(Some(existing), WM_APP_SHOW_READY, WPARAM(0), LPARAM(0));
+                }
                 return Err("rime-voice 已在运行中（请查看右下角系统托盘图标）。".to_string());
             }
             Ok(Self { _handle: handle })
@@ -137,7 +158,11 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let hw_path = resolve_hotwords_path(&cfg, &config_path);
     let replacer = HotwordReplacer::load_file(&hw_path).unwrap_or_default();
 
-    let class_name = to_wide("RimeVoiceDaemonControllerClass");
+    let class_name = to_wide(CONTROLLER_CLASS_NAME);
+    let tb_msg_name = to_wide("TaskbarCreated");
+    let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_msg_name.as_ptr())) };
+    TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Relaxed);
+
     let hinstance =
         unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW 失败: {e}"))?;
     let wc = WNDCLASSW {
@@ -150,17 +175,19 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         RegisterClassW(&wc);
     }
 
+    // Use a hidden top-level WS_OVERLAPPED window (not HWND_MESSAGE) so it receives
+    // Explorer's TaskbarCreated broadcast and can be discovered via FindWindowW.
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR::null(),
-            WINDOW_STYLE(0),
+            WS_OVERLAPPED,
             0,
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(hinstance.into()),
             None,
@@ -248,6 +275,18 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
 
     let hud = HudWindow::create(cfg.ui.show_hud)?;
     let tray = TrayController::install(hwnd, cfg.hotkey.trigger.display_zh())?;
+    hud.show_ready(
+        cfg.hotkey.trigger.display_zh(),
+        cfg.asr.active_backend.short_label(),
+        false,
+    );
+    tray.show_startup_balloon(
+        "rime-voice 已就绪",
+        &format!(
+            "按 {} 开始/停止语音输入，右键右下角麦克风托盘图标打开「图形配置向导」（Win11 可能折在 ^ 区域内）。",
+            cfg.hotkey.trigger.display_zh()
+        ),
+    );
     let machine = SessionMachine::new(Duration::from_millis(cfg.audio.min_duration_ms));
 
     DAEMON.with(|slot| {
@@ -262,6 +301,7 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             active_recording: None,
             hud,
             tray,
+            config_wizard_url: None,
             rx: ui_rx,
             worker_tx: worker_tx.clone(),
         });
@@ -453,10 +493,21 @@ impl DaemonController {
         }
     }
 
-    fn sync_phase_indicators(&self) {
-        self.is_recording_flag
-            .store(self.machine.is_recording(), Ordering::Relaxed);
-        let (icon_state, tip) = match self.machine.phase() {
+    fn show_already_running_toast(&self) {
+        self.hud.show_ready(
+            self.cfg.hotkey.trigger.display_zh(),
+            self.cfg.asr.active_backend.short_label(),
+            true,
+        );
+    }
+
+    fn reinstall_tray_icon(&self) {
+        let (icon_state, tip) = self.current_tray_state();
+        self.tray.reinstall(icon_state, &tip);
+    }
+
+    fn current_tray_state(&self) -> (TrayIconState, String) {
+        match self.machine.phase() {
             AppPhase::Idle => (
                 TrayIconState::Idle,
                 format!(
@@ -475,8 +526,58 @@ impl DaemonController {
             ),
             AppPhase::Transcribing => (TrayIconState::Busy, "rime-voice 正在识别…".to_string()),
             AppPhase::Polishing { .. } => (TrayIconState::Busy, "rime-voice 正在润色…".to_string()),
-        };
+        }
+    }
+
+    fn sync_phase_indicators(&self) {
+        self.is_recording_flag
+            .store(self.machine.is_recording(), Ordering::Relaxed);
+        let (icon_state, tip) = self.current_tray_state();
         self.tray.set_state(icon_state, &tip);
+    }
+
+    fn reload_from_disk(&mut self, toast: &str) {
+        match load_or_init(&self.config_path) {
+            Ok(new_cfg) => {
+                let hw_path = resolve_hotwords_path(&new_cfg, &self.config_path);
+                self.replacer = HotwordReplacer::load_file(&hw_path).unwrap_or_default();
+                GlobalHotkeyHook::update_config(&new_cfg.hotkey);
+                self.machine
+                    .set_min_record_duration(Duration::from_millis(new_cfg.audio.min_duration_ms));
+                self.hud.set_enabled(new_cfg.ui.show_hud);
+                self.cfg = new_cfg;
+                self.sync_phase_indicators();
+                self.hud.show_done(toast);
+            }
+            Err(err) => {
+                self.hud.show_error(&err);
+            }
+        }
+    }
+
+    fn open_config_wizard(&mut self) {
+        if let Some(url) = &self.config_wizard_url {
+            tray::open_url_in_browser(url);
+            return;
+        }
+        let hwnd_raw = self.hwnd.0 as isize;
+        let on_saved = Arc::new(move || unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut _)),
+                WM_APP_RELOAD_CONFIG,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        });
+        match config_ui::spawn_config_server(self.config_path.clone(), on_saved) {
+            Ok(handle) => {
+                tray::open_url_in_browser(&handle.url);
+                self.config_wizard_url = Some(handle.url);
+            }
+            Err(err) => {
+                self.hud.show_error(&err);
+            }
+        }
     }
 
     fn phase_label(&self) -> &'static str {
@@ -526,6 +627,9 @@ impl DaemonController {
                     self.hud.show_error(&err);
                 }
             }
+            TrayCommand::OpenWizard => {
+                self.open_config_wizard();
+            }
             TrayCommand::OpenConfig => {
                 tray::open_path_in_shell(&self.config_path);
             }
@@ -533,23 +637,9 @@ impl DaemonController {
                 let path = resolve_hotwords_path(&self.cfg, &self.config_path);
                 tray::open_path_in_shell(&path);
             }
-            TrayCommand::ReloadConfig => match load_or_init(&self.config_path) {
-                Ok(new_cfg) => {
-                    let hw_path = resolve_hotwords_path(&new_cfg, &self.config_path);
-                    self.replacer = HotwordReplacer::load_file(&hw_path).unwrap_or_default();
-                    GlobalHotkeyHook::update_config(&new_cfg.hotkey);
-                    self.machine.set_min_record_duration(Duration::from_millis(
-                        new_cfg.audio.min_duration_ms,
-                    ));
-                    self.hud.set_enabled(new_cfg.ui.show_hud);
-                    self.cfg = new_cfg;
-                    self.sync_phase_indicators();
-                    self.hud.show_done("已重新加载配置与热词");
-                }
-                Err(err) => {
-                    self.hud.show_error(&err);
-                }
-            },
+            TrayCommand::ReloadConfig => {
+                self.reload_from_disk("已重新加载配置与热词");
+            }
             TrayCommand::Exit => unsafe {
                 PostQuitMessage(0);
             },
@@ -572,6 +662,22 @@ unsafe extern "system" fn daemon_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_SHOW_READY => {
+            DAEMON.with(|slot| {
+                if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                    ctrl.show_already_running_toast();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_RELOAD_CONFIG => {
+            DAEMON.with(|slot| {
+                if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                    ctrl.reload_from_disk("配置已保存并热重载");
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == RECORDING_TICK_TIMER_ID => {
             DAEMON.with(|slot| {
                 if let Some(ctrl) = slot.borrow_mut().as_mut() {
@@ -589,6 +695,14 @@ unsafe extern "system" fn daemon_wnd_proc(
                     }
                 });
             }
+            LRESULT(0)
+        }
+        m if m != 0 && m == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) => {
+            DAEMON.with(|slot| {
+                if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                    ctrl.reinstall_tray_icon();
+                }
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
