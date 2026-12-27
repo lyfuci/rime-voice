@@ -215,6 +215,10 @@ pub struct HotkeyConfig {
     pub trigger: HotkeyKind,
     pub cancel_with_escape: bool,
     pub debounce_ms: u64,
+    /// Ignore keystrokes originating from remote desktop sessions (RDP) or virtual HID
+    /// keyboard drivers (e.g. NetEase UU Remote / GameViewer VHF, Parsec, ViGEm) so a
+    /// controlled PC never triggers simultaneously with the local controller PC.
+    pub ignore_remote_input: bool,
 }
 
 impl Default for HotkeyConfig {
@@ -223,6 +227,7 @@ impl Default for HotkeyConfig {
             trigger: HotkeyKind::RightAlt,
             cancel_with_escape: true,
             debounce_ms: 150,
+            ignore_remote_input: true,
         }
     }
 }
@@ -595,6 +600,7 @@ model = "Qwen/Qwen3-ASR-1.7B"
         assert_eq!(parsed.asr.gpustack.model, "Qwen/Qwen3-ASR-1.7B");
         assert_eq!(parsed.asr.gpustack.base_url, "http://127.0.0.1/v1");
         assert_eq!(parsed.hotkey.trigger, HotkeyKind::RightAlt);
+        assert!(parsed.hotkey.ignore_remote_input);
     }
 
     #[test]

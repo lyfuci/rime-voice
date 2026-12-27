@@ -41,8 +41,8 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
     KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetTimer, TranslateMessage, MB_ICONERROR, MB_OK, MSG, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    SetTimer, TranslateMessage, MB_ICONERROR, MB_OK, MSG, WINDOW_EX_STYLE, WM_APP, WM_INPUT,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 pub const ALREADY_RUNNING_MARKER: &str = "rime-voice 已在运行中";
@@ -111,6 +111,7 @@ struct DaemonController {
     hud: HudWindow,
     tray: TrayController,
     tray_retry_remaining: u8,
+    paused: bool,
     config_wizard_url: Option<String>,
     ui_tx: mpsc::Sender<UiNotice>,
     rx: mpsc::Receiver<UiNotice>,
@@ -361,13 +362,17 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let audio_service = AudioService::spawn();
     let is_recording_flag = Arc::new(AtomicBool::new(false));
 
-    // Install WH_KEYBOARD_LL LAST — right before entering GetMessageW — so the UI thread
-    // begins pumping messages immediately and never triggers Windows' LowLevelHooksTimeout.
+    // Install WH_KEYBOARD_LL + RawInput LAST — right before entering GetMessageW — so the UI
+    // thread begins pumping messages immediately and never triggers Windows' LowLevelHooksTimeout.
     let hook_tx = ui_tx.clone();
-    let hook =
-        GlobalHotkeyHook::install(&cfg.hotkey, Arc::clone(&is_recording_flag), move |action| {
+    let hook = GlobalHotkeyHook::install(
+        hwnd,
+        &cfg.hotkey,
+        Arc::clone(&is_recording_flag),
+        move |action| {
             post_wake(hwnd_raw, &hook_tx, UiNotice::Hotkey(action));
-        })?;
+        },
+    )?;
 
     DAEMON.with(|slot| {
         *slot.borrow_mut() = Some(DaemonController {
@@ -385,6 +390,7 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             hud,
             tray,
             tray_retry_remaining,
+            paused: false,
             config_wizard_url: None,
             ui_tx,
             rx: ui_rx,
@@ -650,6 +656,12 @@ impl DaemonController {
     }
 
     fn current_tray_state(&self) -> (TrayIconState, String) {
+        if self.paused {
+            return (
+                TrayIconState::Idle,
+                "rime-voice 已暂停监听（右键托盘恢复）".to_string(),
+            );
+        }
         match self.machine.phase() {
             AppPhase::Idle => (
                 TrayIconState::Idle,
@@ -757,6 +769,9 @@ impl DaemonController {
     }
 
     fn phase_label(&self) -> &'static str {
+        if self.paused {
+            return "已暂停";
+        }
         match self.machine.phase() {
             AppPhase::Idle => "就绪",
             AppPhase::Recording => "录音中",
@@ -795,6 +810,19 @@ impl DaemonController {
                 let target = !autostart_on;
                 if let Err(err) = autostart::set_enabled(target) {
                     self.hud.show_error(&err);
+                }
+            }
+            TrayCommand::TogglePause => {
+                self.paused = !self.paused;
+                GlobalHotkeyHook::set_paused(self.paused);
+                if self.paused && self.machine.is_recording() {
+                    self.dispatch_event(AppEvent::CancelHotkey);
+                }
+                self.sync_phase_indicators();
+                if self.paused {
+                    self.hud.show_done("已暂停热键监听");
+                } else {
+                    self.hud.show_done("已恢复热键监听");
                 }
             }
             TrayCommand::OpenWizard => match self.ensure_config_wizard_url() {
@@ -840,13 +868,13 @@ fn run_tray_menu_reentrancy_safe() {
         slot.try_borrow().ok().and_then(|guard| {
             guard
                 .as_ref()
-                .map(|c| (c.hwnd, c.cfg.clone(), c.phase_label()))
+                .map(|c| (c.hwnd, c.cfg.clone(), c.paused, c.phase_label()))
         })
     });
     let autostart_on = autostart::is_enabled();
 
-    let chosen = snapshot.and_then(|(hwnd, cfg, phase_label)| {
-        tray::show_context_menu_detached(hwnd, &cfg, autostart_on, phase_label)
+    let chosen = snapshot.and_then(|(hwnd, cfg, paused, phase_label)| {
+        tray::show_context_menu_detached(hwnd, &cfg, autostart_on, paused, phase_label)
     });
 
     MENU_OPEN.with(|m| {
@@ -880,6 +908,11 @@ unsafe extern "system" fn daemon_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_INPUT => {
+            hotkey_win::handle_raw_input(lparam);
+            // MSDN: always forward WM_INPUT to DefWindowProcW for system cleanup.
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_APP_WAKE => {
             DAEMON.with(|slot| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {

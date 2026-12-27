@@ -30,6 +30,7 @@ const CMD_TOGGLE_POLISH: u32 = 301;
 const CMD_TOGGLE_HUD: u32 = 302;
 const CMD_TOGGLE_SOUND: u32 = 303;
 const CMD_TOGGLE_AUTOSTART: u32 = 304;
+const CMD_TOGGLE_PAUSE: u32 = 305;
 const CMD_OPEN_WIZARD: u32 = 400;
 const CMD_OPEN_CONFIG: u32 = 401;
 const CMD_OPEN_HOTWORDS: u32 = 402;
@@ -51,6 +52,7 @@ pub enum TrayCommand {
     ToggleHud,
     ToggleSound,
     ToggleAutostart,
+    TogglePause,
     OpenWizard,
     OpenConfig,
     OpenHotwords,
@@ -191,6 +193,7 @@ pub fn show_context_menu_detached(
     hwnd: HWND,
     cfg: &AppConfig,
     autostart_on: bool,
+    paused: bool,
     phase_label: &str,
 ) -> Option<TrayCommand> {
     unsafe {
@@ -274,6 +277,7 @@ pub fn show_context_menu_detached(
             };
             let _ = AppendMenuW(menu.0, flags, id as usize, PCWSTR(w.as_ptr()));
         };
+        add_toggle(CMD_TOGGLE_PAUSE, "暂停热键监听", paused);
         add_toggle(
             CMD_TOGGLE_POLISH,
             "LLM 润色（去口语/补标点）",
@@ -348,6 +352,7 @@ pub fn show_context_menu_detached(
             CMD_TOGGLE_HUD => Some(TrayCommand::ToggleHud),
             CMD_TOGGLE_SOUND => Some(TrayCommand::ToggleSound),
             CMD_TOGGLE_AUTOSTART => Some(TrayCommand::ToggleAutostart),
+            CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
             CMD_OPEN_WIZARD => Some(TrayCommand::OpenWizard),
             CMD_OPEN_CONFIG => Some(TrayCommand::OpenConfig),
             CMD_OPEN_HOTWORDS => Some(TrayCommand::OpenHotwords),
