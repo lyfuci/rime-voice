@@ -6,6 +6,7 @@ pub enum AppPhase {
     Recording,
     Transcribing,
     Polishing { raw_text: String },
+    Injecting { text: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,10 @@ pub enum AppEvent {
     PolishFailed {
         error: String,
     },
+    InjectSucceeded,
+    InjectFailed {
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +66,7 @@ pub enum AppEffect {
 }
 
 /// Pure session state machine enforcing legal transitions between
-/// Idle -> Recording -> Transcribing -> (optional Polishing) -> Idle.
+/// Idle -> Recording -> Transcribing -> (optional Polishing) -> Injecting -> Idle.
 #[derive(Debug)]
 pub struct SessionMachine {
     phase: AppPhase,
@@ -149,12 +154,10 @@ impl SessionMachine {
                     };
                     vec![AppEffect::ShowHudPolishing, AppEffect::RunPolish(trimmed)]
                 } else {
-                    self.phase = AppPhase::Idle;
-                    vec![
-                        AppEffect::InjectText(trimmed.clone()),
-                        AppEffect::PlayCue(AudioCue::Done),
-                        AppEffect::ShowHudDone(trimmed),
-                    ]
+                    self.phase = AppPhase::Injecting {
+                        text: trimmed.clone(),
+                    };
+                    vec![AppEffect::InjectText(trimmed)]
                 }
             }
             (AppPhase::Transcribing, AppEvent::TranscriptFailed { error }) => {
@@ -172,24 +175,35 @@ impl SessionMachine {
                 } else {
                     trimmed.to_string()
                 };
-                self.phase = AppPhase::Idle;
-                vec![
-                    AppEffect::InjectText(final_text.clone()),
-                    AppEffect::PlayCue(AudioCue::Done),
-                    AppEffect::ShowHudDone(final_text),
-                ]
+                self.phase = AppPhase::Injecting {
+                    text: final_text.clone(),
+                };
+                vec![AppEffect::InjectText(final_text)]
             }
             (AppPhase::Polishing { raw_text }, AppEvent::PolishFailed { error: _ }) => {
                 // Graceful degradation: never drop the user's dictated text if optional polish fails.
                 let fallback = raw_text.clone();
+                self.phase = AppPhase::Injecting {
+                    text: fallback.clone(),
+                };
+                vec![AppEffect::InjectText(fallback)]
+            }
+            (AppPhase::Injecting { text }, AppEvent::InjectSucceeded) => {
+                let preview = text.clone();
                 self.phase = AppPhase::Idle;
                 vec![
-                    AppEffect::InjectText(fallback.clone()),
                     AppEffect::PlayCue(AudioCue::Done),
-                    AppEffect::ShowHudDone(fallback),
+                    AppEffect::ShowHudDone(preview),
                 ]
             }
-            // Ignore hotkey presses during Transcribing/Polishing or stale events.
+            (AppPhase::Injecting { .. }, AppEvent::InjectFailed { error }) => {
+                self.phase = AppPhase::Idle;
+                vec![
+                    AppEffect::PlayCue(AudioCue::Error),
+                    AppEffect::ShowHudError(error),
+                ]
+            }
+            // Ignore hotkey presses during Transcribing/Polishing/Injecting or stale events.
             _ => Vec::new(),
         }
     }
@@ -200,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_happy_path_without_polish() {
+    fn full_happy_path_waits_for_inject_completion_before_done_cue() {
         let mut sm = SessionMachine::new(Duration::from_millis(250));
         assert_eq!(sm.phase(), &AppPhase::Idle);
 
@@ -224,8 +238,52 @@ mod tests {
             cleaned_text: "你好世界".into(),
             polish_enabled: false,
         });
+        assert_eq!(
+            sm.phase(),
+            &AppPhase::Injecting {
+                text: "你好世界".into()
+            }
+        );
+        // Must NOT emit Done cue or ShowHudDone before injection actually finishes.
+        assert_eq!(e4, vec![AppEffect::InjectText("你好世界".into())]);
+        // Hotkey while injecting is ignored so concurrent clipboard/paste never collides.
+        assert!(sm.handle(AppEvent::ToggleHotkey).is_empty());
+
+        let e5 = sm.handle(AppEvent::InjectSucceeded);
         assert_eq!(sm.phase(), &AppPhase::Idle);
-        assert!(e4.contains(&AppEffect::InjectText("你好世界".into())));
+        assert_eq!(
+            e5,
+            vec![
+                AppEffect::PlayCue(AudioCue::Done),
+                AppEffect::ShowHudDone("你好世界".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_failure_transitions_cleanly_to_idle_with_error() {
+        let mut sm = SessionMachine::new(Duration::from_millis(200));
+        sm.handle(AppEvent::ToggleHotkey);
+        sm.handle(AppEvent::RecordingStopped {
+            duration: Duration::from_secs(1),
+        });
+        sm.handle(AppEvent::TranscriptReady {
+            cleaned_text: "测试".into(),
+            polish_enabled: false,
+        });
+        assert!(matches!(sm.phase(), AppPhase::Injecting { .. }));
+
+        let e = sm.handle(AppEvent::InjectFailed {
+            error: "clipboard tampered".into(),
+        });
+        assert_eq!(sm.phase(), &AppPhase::Idle);
+        assert_eq!(
+            e,
+            vec![
+                AppEffect::PlayCue(AudioCue::Error),
+                AppEffect::ShowHudError("clipboard tampered".into()),
+            ]
+        );
     }
 
     #[test]
@@ -271,8 +329,10 @@ mod tests {
         let e2 = sm.handle(AppEvent::PolishFailed {
             error: "timeout".into(),
         });
+        assert!(matches!(sm.phase(), AppPhase::Injecting { .. }));
+        assert_eq!(e2, vec![AppEffect::InjectText("测试原始转写".into())]);
+        sm.handle(AppEvent::InjectSucceeded);
         assert_eq!(sm.phase(), &AppPhase::Idle);
-        assert!(e2.contains(&AppEffect::InjectText("测试原始转写".into())));
 
         // Empty polish response must also preserve raw_text.
         sm.handle(AppEvent::ToggleHotkey);
@@ -284,7 +344,9 @@ mod tests {
             polish_enabled: true,
         });
         let e3 = sm.handle(AppEvent::PolishReady { text: "   ".into() });
+        assert!(matches!(sm.phase(), AppPhase::Injecting { .. }));
+        assert_eq!(e3, vec![AppEffect::InjectText("不能丢的原文".into())]);
+        sm.handle(AppEvent::InjectSucceeded);
         assert_eq!(sm.phase(), &AppPhase::Idle);
-        assert!(e3.contains(&AppEffect::InjectText("不能丢的原文".into())));
     }
 }

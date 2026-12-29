@@ -247,7 +247,7 @@
       <label class="field">
         <span class="lbl">文字上屏方式</span>
         <select id="general_inject_mode">
-          <option value="auto">自动（短句或剪贴板含图片直接键入 / 长句剪贴板还原）</option>
+          <option value="auto">自动（160 字内或含图片/富文本直接键入 / 超长或远控剪贴板）</option>
           <option value="clipboard">始终剪贴板粘贴并还原</option>
           <option value="send_input">始终 Unicode 直接键入</option>
         </select>
@@ -262,7 +262,8 @@
       <label class="check"><input type="checkbox" id="ui_play_sound"> 播放提示音</label>
       <label class="check"><input type="checkbox" id="hotkey_cancel_esc"> 录音中按 Esc 取消</label>
       <label class="check"><input type="checkbox" id="hotkey_ignore_remote"> 忽略远程/虚拟键盘输入（防止远控时双机同时触发）</label>
-      <label class="check"><input type="checkbox" id="general_restore_clip"> 粘贴后还原原剪贴板内容</label>
+      <label class="check"><input type="checkbox" id="general_restore_clip"> 粘贴后静默还原原剪贴板内容</label>
+      <label class="check"><input type="checkbox" id="general_abort_focus"> 识别期间切到其他软件时取消上屏</label>
     </div>
   </section>
 
@@ -579,6 +580,7 @@ function collectConfig() {
   cfg.general.language = val("general_language");
   cfg.general.inject_mode = val("general_inject_mode");
   cfg.general.restore_clipboard = checked("general_restore_clip");
+  cfg.general.abort_on_focus_change = checked("general_abort_focus");
   cfg.audio.input_device = val("audio_input_device").trim();
   cfg.ui.show_hud = checked("ui_show_hud");
   cfg.ui.play_sound = checked("ui_play_sound");
@@ -633,6 +635,7 @@ async function loadState() {
   setVal("general_language", CURRENT_CFG.general.language);
   setVal("general_inject_mode", CURRENT_CFG.general.inject_mode);
   setChecked("general_restore_clip", CURRENT_CFG.general.restore_clipboard);
+  setChecked("general_abort_focus", CURRENT_CFG.general.abort_on_focus_change === true);
   setVal("audio_input_device", CURRENT_CFG.audio.input_device);
   setChecked("ui_show_hud", CURRENT_CFG.ui.show_hud);
   setChecked("ui_play_sound", CURRENT_CFG.ui.play_sound);
