@@ -9,7 +9,7 @@ pub mod tray;
 use crate::asr::{AsrManager, AsrRequest};
 use crate::audio_util::AudioClip;
 use crate::config::{
-    load_or_init, resolve_hotwords_path, save_config, AppConfig, InjectMode, Language,
+    load_or_init, resolve_hotwords_path, save_config, AppConfig, GeneralConfig, Language,
 };
 use crate::config_ui;
 use crate::hotkey::HotkeyAction;
@@ -71,8 +71,9 @@ enum WorkerJob {
     },
     Inject {
         text: String,
-        mode: InjectMode,
-        restore_clipboard: bool,
+        general_cfg: GeneralConfig,
+        expected_target: Option<inject::TargetWindowSnapshot>,
+        diag_dir: Option<PathBuf>,
     },
     Shutdown,
 }
@@ -88,6 +89,7 @@ enum UiNotice {
     TranscriptFailed(String),
     PolishReady(String),
     PolishFailed(String),
+    InjectSucceeded,
     InjectFailed(String),
 }
 
@@ -106,6 +108,7 @@ struct DaemonController {
     live_level_bits: Arc<AtomicU32>,
     recording_started_at: Option<Instant>,
     stopping_capture: bool,
+    pending_target: Option<inject::TargetWindowSnapshot>,
     audio_service: AudioService,
     asr_manager: Arc<AsrManager>,
     hud: HudWindow,
@@ -320,13 +323,18 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 },
                 WorkerJob::Inject {
                     text,
-                    mode,
-                    restore_clipboard,
-                } => {
-                    if let Err(err) = inject::inject_text(&text, mode, restore_clipboard) {
-                        post_wake(hwnd_raw, &worker_tx_ui, UiNotice::InjectFailed(err));
-                    }
-                }
+                    general_cfg,
+                    expected_target,
+                    diag_dir,
+                } => match inject::inject_text(
+                    &text,
+                    &general_cfg,
+                    expected_target,
+                    diag_dir.as_deref(),
+                ) {
+                    Ok(()) => post_wake(hwnd_raw, &worker_tx_ui, UiNotice::InjectSucceeded),
+                    Err(err) => post_wake(hwnd_raw, &worker_tx_ui, UiNotice::InjectFailed(err)),
+                },
                 WorkerJob::Shutdown => break,
             }
         }
@@ -385,6 +393,7 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             live_level_bits: Arc::new(AtomicU32::new(0)),
             recording_started_at: None,
             stopping_capture: false,
+            pending_target: None,
             audio_service,
             asr_manager: shared_asr,
             hud,
@@ -491,9 +500,13 @@ impl DaemonController {
                 UiNotice::PolishFailed(error) => {
                     self.dispatch_event(AppEvent::PolishFailed { error });
                 }
+                UiNotice::InjectSucceeded => {
+                    self.pending_target = None;
+                    self.dispatch_event(AppEvent::InjectSucceeded);
+                }
                 UiNotice::InjectFailed(error) => {
-                    sound::play_cue(crate::state::AudioCue::Error, self.cfg.ui.play_sound);
-                    self.hud.show_error(&error);
+                    self.pending_target = None;
+                    self.dispatch_event(AppEvent::InjectFailed { error });
                 }
             }
         }
@@ -558,6 +571,7 @@ impl DaemonController {
                     return;
                 }
                 self.stopping_capture = true;
+                self.pending_target = inject::capture_foreground_target();
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID);
                 }
@@ -570,6 +584,7 @@ impl DaemonController {
             AppEffect::StopCaptureDiscard => {
                 self.stopping_capture = false;
                 self.recording_started_at = None;
+                self.pending_target = None;
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID);
                 }
@@ -583,10 +598,16 @@ impl DaemonController {
                 });
             }
             AppEffect::InjectText(text) => {
+                let diag_dir = self
+                    .config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(PathBuf::from);
                 let _ = self.worker_tx.send(WorkerJob::Inject {
                     text,
-                    mode: self.cfg.general.inject_mode,
-                    restore_clipboard: self.cfg.general.restore_clipboard,
+                    general_cfg: self.cfg.general.clone(),
+                    expected_target: self.pending_target,
+                    diag_dir,
                 });
             }
             AppEffect::ShowHudRecording => {
@@ -681,6 +702,7 @@ impl DaemonController {
             ),
             AppPhase::Transcribing => (TrayIconState::Busy, "rime-voice 正在识别…".to_string()),
             AppPhase::Polishing { .. } => (TrayIconState::Busy, "rime-voice 正在润色…".to_string()),
+            AppPhase::Injecting { .. } => (TrayIconState::Busy, "rime-voice 正在上屏…".to_string()),
         }
     }
 
@@ -777,6 +799,7 @@ impl DaemonController {
             AppPhase::Recording => "录音中",
             AppPhase::Transcribing => "识别中",
             AppPhase::Polishing { .. } => "润色中",
+            AppPhase::Injecting { .. } => "上屏中",
         }
     }
 

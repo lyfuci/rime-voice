@@ -196,6 +196,29 @@ pub struct GeneralConfig {
     pub hotwords_file: String,
     /// Restore original clipboard text after paste in clipboard/auto mode.
     pub restore_clipboard: bool,
+    /// In `auto` mode for local (non-remote) apps, single-line text up to this many UTF-16
+    /// code units is typed directly via Unicode `SendInput` without touching the clipboard.
+    pub send_input_max_chars: usize,
+    /// Delay (ms) between writing clipboard and sending `Ctrl+V` for local apps.
+    pub clipboard_pre_paste_delay_ms: u64,
+    /// Maximum wait (ms) after `Ctrl+V` before silently restoring local clipboard when
+    /// delayed-render consumption is not observed.
+    pub clipboard_restore_delay_ms: u64,
+    /// Delay (ms) between writing clipboard and sending `Ctrl+V` when targeting a remote
+    /// desktop client window, allowing remote clipboard sync to propagate first.
+    pub remote_pre_paste_delay_ms: u64,
+    /// Wait (ms) after `Ctrl+V` before silently restoring clipboard when targeting a remote
+    /// desktop client window.
+    pub remote_restore_delay_ms: u64,
+    /// Additional executable names (e.g. `"myrdp.exe"` or `"novnc"`) treated as remote-desktop
+    /// / clipboard-bridge clients alongside the built-in list.
+    pub extra_remote_clients: Vec<String>,
+    /// Attach `ExcludeClipboardContentFromMonitorProcessing` when pasting into local apps.
+    /// Set `false` if a local/WSLg clipboard bridge needs to observe local pastes.
+    pub exclude_clipboard_monitors: bool,
+    /// Abort injection instead of typing/pasting into a different application if foreground
+    /// focus switched to another process after recording stopped.
+    pub abort_on_focus_change: bool,
 }
 
 impl Default for GeneralConfig {
@@ -205,6 +228,14 @@ impl Default for GeneralConfig {
             inject_mode: InjectMode::Auto,
             hotwords_file: String::new(),
             restore_clipboard: true,
+            send_input_max_chars: 160,
+            clipboard_pre_paste_delay_ms: 20,
+            clipboard_restore_delay_ms: 500,
+            remote_pre_paste_delay_ms: 180,
+            remote_restore_delay_ms: 1200,
+            extra_remote_clients: Vec::new(),
+            exclude_clipboard_monitors: true,
+            abort_on_focus_change: false,
         }
     }
 }
@@ -601,6 +632,12 @@ model = "Qwen/Qwen3-ASR-1.7B"
         assert_eq!(parsed.asr.gpustack.base_url, "http://127.0.0.1/v1");
         assert_eq!(parsed.hotkey.trigger, HotkeyKind::RightAlt);
         assert!(parsed.hotkey.ignore_remote_input);
+        assert_eq!(parsed.general.send_input_max_chars, 160);
+        assert_eq!(parsed.general.clipboard_restore_delay_ms, 500);
+        assert_eq!(parsed.general.remote_pre_paste_delay_ms, 180);
+        assert_eq!(parsed.general.remote_restore_delay_ms, 1200);
+        assert!(parsed.general.exclude_clipboard_monitors);
+        assert!(!parsed.general.abort_on_focus_change);
     }
 
     #[test]

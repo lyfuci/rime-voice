@@ -2,7 +2,7 @@
 //! virtual keyboard inputs from local physical keyboards and adapting text injection
 //! when the focused window is a remote-desktop client.
 
-use crate::config::InjectMode;
+use crate::config::{GeneralConfig, InjectMode};
 
 /// RawInput `RAWKEYBOARD.Flags` bit constants (matching Win32 `WinUser.h`).
 pub const RI_KEY_BREAK_FLAG: u16 = 0x0001;
@@ -107,13 +107,10 @@ pub fn raw_keyboard_to_vk(vkey: u16, make_code: u16, flags: u16) -> Option<u32> 
     }
 }
 
-/// Returns `true` when the given executable path or basename belongs to a known remote-desktop
-/// client window (where `SendInput(KEYEVENTF_UNICODE)` often drops CJK text and clipboard sync
-/// requires monitor visibility plus extra propagation delay).
-pub fn is_remote_client_exe(exe_path_or_name: &str) -> bool {
+fn normalize_exe_stem(exe_path_or_name: &str) -> Option<String> {
     let trimmed = exe_path_or_name.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let basename = trimmed
         .rsplit(['\\', '/'])
@@ -121,6 +118,28 @@ pub fn is_remote_client_exe(exe_path_or_name: &str) -> bool {
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
     let stem = basename.strip_suffix(".exe").unwrap_or(&basename);
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+/// Returns `true` when the given executable path or basename belongs to a known remote-desktop
+/// client window (or any user-configured entry in `extra_remote_clients`), where
+/// `SendInput(KEYEVENTF_UNICODE)` often drops CJK text and clipboard sync requires monitor
+/// visibility plus extra propagation delay.
+pub fn is_remote_client_exe(exe_path_or_name: &str) -> bool {
+    is_remote_client_exe_with_extras(exe_path_or_name, &[])
+}
+
+pub fn is_remote_client_exe_with_extras(
+    exe_path_or_name: &str,
+    extra_remote_clients: &[String],
+) -> bool {
+    let Some(stem) = normalize_exe_stem(exe_path_or_name) else {
+        return false;
+    };
 
     const REMOTE_CLIENT_STEMS: &[&str] = &[
         "mstsc",
@@ -143,9 +162,44 @@ pub fn is_remote_client_exe(exe_path_or_name: &str) -> bool {
         "tightvnc",
         "remotedesktopmanager",
         "mremoteng",
+        "wslg",
     ];
 
-    REMOTE_CLIENT_STEMS.contains(&stem)
+    if REMOTE_CLIENT_STEMS.contains(&stem.as_str()) {
+        return true;
+    }
+    extra_remote_clients
+        .iter()
+        .filter_map(|e| normalize_exe_stem(e))
+        .any(|extra| extra == stem)
+}
+
+/// Tunable injection parameters derived from `GeneralConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectionOptions {
+    pub mode: InjectMode,
+    pub restore_clipboard: bool,
+    pub send_input_max_chars: usize,
+    pub local_pre_paste_delay_ms: u64,
+    pub local_restore_delay_ms: u64,
+    pub remote_pre_paste_delay_ms: u64,
+    pub remote_restore_delay_ms: u64,
+    pub exclude_clipboard_monitors: bool,
+}
+
+impl From<&GeneralConfig> for InjectionOptions {
+    fn from(cfg: &GeneralConfig) -> Self {
+        Self {
+            mode: cfg.inject_mode,
+            restore_clipboard: cfg.restore_clipboard,
+            send_input_max_chars: cfg.send_input_max_chars.min(2000),
+            local_pre_paste_delay_ms: cfg.clipboard_pre_paste_delay_ms.clamp(5, 2000),
+            local_restore_delay_ms: cfg.clipboard_restore_delay_ms.clamp(100, 5000),
+            remote_pre_paste_delay_ms: cfg.remote_pre_paste_delay_ms.clamp(20, 3000),
+            remote_restore_delay_ms: cfg.remote_restore_delay_ms.clamp(200, 8000),
+            exclude_clipboard_monitors: cfg.exclude_clipboard_monitors,
+        }
+    }
 }
 
 /// Concrete injection plan selected for a single dictation commit.
@@ -153,43 +207,50 @@ pub fn is_remote_client_exe(exe_path_or_name: &str) -> bool {
 pub enum InjectionStrategy {
     DirectSendInput,
     ClipboardPaste {
-        /// Whether to set `ExcludeClipboardContentFromMonitorProcessing` (must be `false`
-        /// when targeting remote-desktop windows so `rdpclip` / remote clipboard sync picks it up).
+        /// Whether to set `ExcludeClipboardContentFromMonitorProcessing` when writing the
+        /// dictated text (must be `false` for remote/bridge/inaccessible targets so clipboard
+        /// sync monitors propagate the snippet).
         exclude_from_monitors: bool,
+        /// Whether to use Win32 Delayed Rendering (`WM_RENDERFORMAT`) to detect exact target
+        /// paste consumption before restoring the previous clipboard text.
+        /// Only enabled for local targets when `restore_clipboard` is true.
+        use_delayed_rendering: bool,
         /// Delay after `CloseClipboard()` before pressing `Ctrl+V` (gives remote sync time to propagate).
         pre_paste_delay_ms: u64,
-        /// Delay after `Ctrl+V` before restoring the user's previous clipboard text.
+        /// Fallback wait after `Ctrl+V` before silently restoring the user's previous clipboard text.
         restore_delay_ms: u64,
-        /// Whether to fall back to `SendInput` if clipboard open/write fails.
+        /// Whether to fall back to `SendInput` if clipboard open/write/fence fails.
         allow_send_input_fallback: bool,
     },
 }
 
 pub fn plan_injection(
-    mode: InjectMode,
+    opts: InjectionOptions,
     text: &str,
-    restore_clipboard: bool,
     has_non_text_clipboard: bool,
     target_is_remote_client: bool,
+    target_access_denied: bool,
 ) -> InjectionStrategy {
-    let remote_clipboard = InjectionStrategy::ClipboardPaste {
+    let remote_clipboard = |allow_fallback: bool| InjectionStrategy::ClipboardPaste {
         exclude_from_monitors: false,
-        pre_paste_delay_ms: 80,
-        restore_delay_ms: 450,
-        allow_send_input_fallback: false,
+        use_delayed_rendering: false,
+        pre_paste_delay_ms: opts.remote_pre_paste_delay_ms,
+        restore_delay_ms: opts.remote_restore_delay_ms,
+        allow_send_input_fallback: allow_fallback,
     };
     let local_clipboard = |allow_fallback: bool| InjectionStrategy::ClipboardPaste {
-        exclude_from_monitors: true,
-        pre_paste_delay_ms: 20,
-        restore_delay_ms: 180,
+        exclude_from_monitors: opts.exclude_clipboard_monitors && !target_access_denied,
+        use_delayed_rendering: opts.restore_clipboard && !target_access_denied,
+        pre_paste_delay_ms: opts.local_pre_paste_delay_ms,
+        restore_delay_ms: opts.local_restore_delay_ms,
         allow_send_input_fallback: allow_fallback,
     };
 
-    match mode {
+    match opts.mode {
         InjectMode::SendInput => InjectionStrategy::DirectSendInput,
         InjectMode::Clipboard => {
             if target_is_remote_client {
-                remote_clipboard
+                remote_clipboard(false)
             } else {
                 local_clipboard(false)
             }
@@ -197,20 +258,18 @@ pub fn plan_injection(
         InjectMode::Auto => {
             if target_is_remote_client {
                 // Remote-desktop clients frequently drop `KEYEVENTF_UNICODE` CJK keystrokes;
-                // always prefer remote-sync-friendly clipboard paste.
-                return InjectionStrategy::ClipboardPaste {
-                    exclude_from_monitors: false,
-                    pre_paste_delay_ms: 80,
-                    restore_delay_ms: 450,
-                    allow_send_input_fallback: true,
-                };
+                // always prefer remote-sync-friendly eager clipboard paste.
+                return remote_clipboard(true);
             }
             let utf16_len = text.encode_utf16().count();
             let has_newline = text.contains('\n') || text.contains('\r');
-            if utf16_len <= 12 && !has_newline {
+            if opts.send_input_max_chars > 0
+                && utf16_len <= opts.send_input_max_chars
+                && !has_newline
+            {
                 return InjectionStrategy::DirectSendInput;
             }
-            if restore_clipboard && has_non_text_clipboard && !has_newline {
+            if opts.restore_clipboard && has_non_text_clipboard && !has_newline {
                 return InjectionStrategy::DirectSendInput;
             }
             local_clipboard(true)
@@ -221,6 +280,10 @@ pub fn plan_injection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_opts() -> InjectionOptions {
+        InjectionOptions::from(&GeneralConfig::default())
+    }
 
     #[test]
     fn classifies_physical_and_virtual_keyboards_accurately() {
@@ -304,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn identifies_remote_desktop_client_executables() {
+    fn identifies_remote_desktop_client_executables_and_extras() {
         assert!(is_remote_client_exe(r"C:\Windows\System32\mstsc.exe"));
         assert!(is_remote_client_exe(
             r"D:\Program Files\Netease\GameViewer\bin\GameViewer.exe"
@@ -317,40 +380,71 @@ mod tests {
         assert!(!is_remote_client_exe(r"C:\Windows\notepad.exe"));
         assert!(!is_remote_client_exe(r"C:\Program Files\WeChat\WeChat.exe"));
         assert!(!is_remote_client_exe(""));
+
+        let extras = vec!["CustomRemote.exe".to_string(), "bastion_client".to_string()];
+        assert!(is_remote_client_exe_with_extras(
+            r"D:\Tools\CustomRemote.exe",
+            &extras
+        ));
+        assert!(is_remote_client_exe_with_extras(
+            "bastion_client.exe",
+            &extras
+        ));
     }
 
     #[test]
-    fn remote_client_auto_mode_forces_sync_friendly_clipboard_paste() {
-        // Local short Chinese text -> DirectSendInput
+    fn auto_mode_prefers_direct_send_input_for_medium_local_text_and_sync_clipboard_for_remote() {
+        let opts = default_opts();
+
+        // Local 50-char Chinese sentence -> DirectSendInput (zero clipboard touch!)
+        let medium = "这是一段五十个字以内的日常语音输入文本，在本地模式下应该直接键入而完全不碰系统剪贴板。";
         assert_eq!(
-            plan_injection(InjectMode::Auto, "你好世界", true, false, false),
+            plan_injection(opts, medium, false, false, false),
             InjectionStrategy::DirectSendInput
         );
-        // Same short Chinese text into remote desktop -> ClipboardPaste without monitor exclusion
+
+        // Same text into remote desktop -> eager ClipboardPaste without monitor exclusion & wider delays
         assert_eq!(
-            plan_injection(InjectMode::Auto, "你好世界", true, false, true),
+            plan_injection(opts, medium, false, true, false),
             InjectionStrategy::ClipboardPaste {
                 exclude_from_monitors: false,
-                pre_paste_delay_ms: 80,
-                restore_delay_ms: 450,
+                use_delayed_rendering: false,
+                pre_paste_delay_ms: 180,
+                restore_delay_ms: 1200,
                 allow_send_input_fallback: true,
             }
         );
-        // Local long text -> ClipboardPaste WITH monitor exclusion and 180ms restore wait
+
+        // Local multiline text -> delayed-rendering ClipboardPaste WITH monitor exclusion & 500ms fallback
         assert_eq!(
-            plan_injection(
-                InjectMode::Auto,
-                "这是一段超过十二个字的中文测试文本用于验证本地剪贴板策略",
-                true,
-                false,
-                false
-            ),
+            plan_injection(opts, "第一行\n第二行", false, false, false),
             InjectionStrategy::ClipboardPaste {
                 exclude_from_monitors: true,
+                use_delayed_rendering: true,
                 pre_paste_delay_ms: 20,
-                restore_delay_ms: 180,
+                restore_delay_ms: 500,
                 allow_send_input_fallback: true,
             }
+        );
+
+        // When OpenProcess failed with ACCESS_DENIED (elevated/protected window), drop monitor exclusion
+        // and delayed rendering so elevated remote bridges are never blocked.
+        assert_eq!(
+            plan_injection(opts, "第一行\n第二行", false, false, true),
+            InjectionStrategy::ClipboardPaste {
+                exclude_from_monitors: false,
+                use_delayed_rendering: false,
+                pre_paste_delay_ms: 20,
+                restore_delay_ms: 500,
+                allow_send_input_fallback: true,
+            }
+        );
+
+        // Very long (>160 chars) single-line local text when rich/non-text clipboard is present -> DirectSendInput
+        let very_long = "汉".repeat(200);
+        assert_eq!(
+            plan_injection(opts, &very_long, true, false, false),
+            InjectionStrategy::DirectSendInput
         );
     }
 }
