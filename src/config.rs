@@ -428,6 +428,11 @@ impl Default for PolishConfig {
 pub struct UiConfig {
     pub show_hud: bool,
     pub play_sound: bool,
+    /// Show an always-on-top, non-focus-stealing clickable desktop floating ball (opt-in).
+    pub show_floating_ball: bool,
+    /// Saved screen coordinates of the floating ball (`None` = bottom-right of primary work area).
+    pub floating_ball_x: Option<i32>,
+    pub floating_ball_y: Option<i32>,
 }
 
 impl Default for UiConfig {
@@ -435,6 +440,9 @@ impl Default for UiConfig {
         Self {
             show_hud: true,
             play_sound: true,
+            show_floating_ball: false,
+            floating_ball_x: None,
+            floating_ball_y: None,
         }
     }
 }
@@ -614,6 +622,22 @@ mod tests {
         assert_eq!(parsed.asr.gpustack.model, "qwen3-asr");
         assert_eq!(parsed.asr.gpustack.base_url, "http://127.0.0.1/v1");
         assert!(!parsed.polish.enabled);
+        assert!(!parsed.ui.show_floating_ball);
+        assert_eq!(parsed.ui.floating_ball_x, None);
+        assert_eq!(parsed.ui.floating_ball_y, None);
+    }
+
+    #[test]
+    fn floating_ball_config_round_trips_toml() {
+        let mut cfg = AppConfig::default();
+        cfg.ui.show_floating_ball = true;
+        cfg.ui.floating_ball_x = Some(1420);
+        cfg.ui.floating_ball_y = Some(860);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&text).unwrap();
+        assert!(parsed.ui.show_floating_ball);
+        assert_eq!(parsed.ui.floating_ball_x, Some(1420));
+        assert_eq!(parsed.ui.floating_ball_y, Some(860));
     }
 
     #[test]

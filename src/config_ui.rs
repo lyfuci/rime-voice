@@ -808,6 +808,7 @@ mod tests {
             state_resp["config"]["asr"]["active_backend"],
             "local_sensevoice"
         );
+        assert_eq!(state_resp["config"]["ui"]["show_floating_ball"], false);
 
         // 5. Rejects arbitrary hotwords_file outside config dir
         let mut escape_cfg: AppConfig =
@@ -830,6 +831,9 @@ mod tests {
         let mut updated: AppConfig = serde_json::from_value(state_resp["config"].clone()).unwrap();
         updated.asr.active_backend = BackendKind::Gemini;
         updated.asr.gemini.api_key = "AIza-test-only".into();
+        updated.ui.show_floating_ball = true;
+        updated.ui.floating_ball_x = Some(1500);
+        updated.ui.floating_ball_y = Some(820);
 
         let save_resp: serde_json::Value = client
             .post(format!(
@@ -850,6 +854,9 @@ mod tests {
         let reloaded = load_or_init(&cfg_path).unwrap();
         assert_eq!(reloaded.asr.active_backend, BackendKind::Gemini);
         assert_eq!(reloaded.asr.gemini.api_key, "AIza-test-only");
+        assert!(reloaded.ui.show_floating_ball);
+        assert_eq!(reloaded.ui.floating_ball_x, Some(1500));
+        assert_eq!(reloaded.ui.floating_ball_y, Some(820));
 
         // 7. Non-UTF-8 hotwords.tsv is flagged non-editable and never wiped when saving config
         let hw_path = tmp_dir.join("hotwords.tsv");

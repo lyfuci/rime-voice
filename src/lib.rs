@@ -2,6 +2,7 @@ pub mod asr;
 pub mod audio_util;
 pub mod config;
 pub mod config_ui;
+pub mod floating_ball;
 pub mod hotkey;
 pub mod model_download;
 pub mod net;

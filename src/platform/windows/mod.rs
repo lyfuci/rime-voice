@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod autostart;
+pub mod floating_ball_win;
 pub mod hotkey_win;
 pub mod hud;
 pub mod inject;
@@ -12,11 +13,15 @@ use crate::config::{
     load_or_init, resolve_hotwords_path, save_config, AppConfig, GeneralConfig, Language,
 };
 use crate::config_ui;
+use crate::floating_ball::BallVisualPhase;
 use crate::hotkey::HotkeyAction;
 use crate::polish::polish_text;
 use crate::postprocess::HotwordReplacer;
 use crate::state::{AppEffect, AppEvent, AppPhase, SessionMachine};
 use audio::AudioService;
+use floating_ball_win::{
+    FloatingBallWindow, WM_APP_BALL_MOVED, WM_APP_BALL_RIGHT_CLICK, WM_APP_BALL_TOGGLE,
+};
 use hotkey_win::GlobalHotkeyHook;
 use hud::HudWindow;
 use std::cell::RefCell;
@@ -112,6 +117,7 @@ struct DaemonController {
     audio_service: AudioService,
     asr_manager: Arc<AsrManager>,
     hud: HudWindow,
+    floating_ball: FloatingBallWindow,
     tray: TrayController,
     tray_retry_remaining: u8,
     paused: bool,
@@ -341,6 +347,11 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     });
 
     let hud = HudWindow::create(cfg.ui.show_hud)?;
+    let floating_ball = FloatingBallWindow::create(
+        hwnd,
+        cfg.ui.show_floating_ball,
+        cfg.ui.floating_ball_x.zip(cfg.ui.floating_ball_y),
+    )?;
     let tray = TrayController::install(hwnd, cfg.hotkey.trigger.display_zh())?;
     if let Some(hw_err) = initial_hw_err {
         hud.show_error(&hw_err);
@@ -397,6 +408,7 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             audio_service,
             asr_manager: shared_asr,
             hud,
+            floating_ball,
             tray,
             tray_retry_remaining,
             paused: false,
@@ -530,6 +542,7 @@ impl DaemonController {
                 self.cfg.hotkey.trigger.display_zh(),
                 level,
             );
+            self.floating_ball.set_recording_level(level);
         }
     }
 
@@ -709,6 +722,14 @@ impl DaemonController {
     fn sync_phase_indicators(&self) {
         self.is_recording_flag
             .store(self.machine.is_recording(), Ordering::Relaxed);
+        let ball_phase = match self.machine.phase() {
+            AppPhase::Idle => BallVisualPhase::Idle,
+            AppPhase::Recording => BallVisualPhase::Recording,
+            AppPhase::Transcribing | AppPhase::Polishing { .. } | AppPhase::Injecting { .. } => {
+                BallVisualPhase::Busy
+            }
+        };
+        self.floating_ball.set_phase(ball_phase);
         let (icon_state, tip) = self.current_tray_state();
         self.tray.set_state(icon_state, &tip);
     }
@@ -726,6 +747,10 @@ impl DaemonController {
         self.machine
             .set_min_record_duration(Duration::from_millis(new_cfg.audio.min_duration_ms));
         self.hud.set_enabled(new_cfg.ui.show_hud);
+        self.floating_ball.set_enabled(
+            new_cfg.ui.show_floating_ball,
+            new_cfg.ui.floating_ball_x.zip(new_cfg.ui.floating_ball_y),
+        );
         self.cfg = new_cfg;
         self.sync_phase_indicators();
         hw_err
@@ -824,6 +849,10 @@ impl DaemonController {
             TrayCommand::ToggleHud => {
                 let next = !self.cfg.ui.show_hud;
                 self.mutate_and_save_config(|c| c.ui.show_hud = next);
+            }
+            TrayCommand::ToggleFloatingBall => {
+                let next = !self.cfg.ui.show_floating_ball;
+                self.mutate_and_save_config(|c| c.ui.show_floating_ball = next);
             }
             TrayCommand::ToggleSound => {
                 let next = !self.cfg.ui.play_sound;
@@ -961,6 +990,48 @@ unsafe extern "system" fn daemon_wnd_proc(
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     if let Some(ctrl) = guard.as_mut() {
                         ctrl.reload_from_disk("配置已保存并热重载");
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_BALL_TOGGLE => {
+            DAEMON.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        ctrl.dispatch_event(AppEvent::ToggleHotkey);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_BALL_RIGHT_CLICK => {
+            let canceled = DAEMON.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        if ctrl.machine.is_recording() {
+                            ctrl.dispatch_event(AppEvent::CancelHotkey);
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if !canceled {
+                run_tray_menu_reentrancy_safe();
+            }
+            LRESULT(0)
+        }
+        WM_APP_BALL_MOVED => {
+            let x = (wparam.0 as u32) as i32;
+            let y = (lparam.0 as u32) as i32;
+            DAEMON.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        ctrl.mutate_and_save_config(|c| {
+                            c.ui.floating_ball_x = Some(x);
+                            c.ui.floating_ball_y = Some(y);
+                        });
                     }
                 }
             });
