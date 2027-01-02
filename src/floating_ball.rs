@@ -511,10 +511,10 @@ mod tests {
             // Corner pixel (0, 0) must be completely transparent for circular click-through.
             assert_eq!(pixels[3], 0);
             // Every pixel must obey strict premultiplied BGRA invariant for Win32 ULW_ALPHA.
-            for chunk in pixels.chunks_exact(4) {
-                assert!(chunk[0] <= chunk[3]);
-                assert!(chunk[1] <= chunk[3]);
-                assert!(chunk[2] <= chunk[3]);
+            for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
+                assert!(b <= a);
+                assert!(g <= a);
+                assert!(r <= a);
             }
             // Center pixel must be opaque.
             let mid = ((32 * BALL_CANVAS_SIZE + 32) * 4) as usize;
