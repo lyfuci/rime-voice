@@ -1,6 +1,6 @@
 use crate::asr::{AsrBackend, AsrRequest, AsrResult};
 use crate::config::{resolve_secret, OpenAiCompatConfig};
-use crate::net::build_http_client;
+use crate::net::shared_http_client;
 use reqwest::blocking::multipart;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
@@ -80,9 +80,9 @@ impl AsrBackend for OpenAiCompatAsr {
         }
 
         let timeout = Duration::from_secs(self.cfg.timeout_sec.clamp(5, 180));
-        let client = build_http_client(&endpoint, Some(timeout), Some(Duration::from_secs(10)))?;
+        let client = shared_http_client(&endpoint)?;
 
-        let mut builder = client.post(&endpoint).multipart(form);
+        let mut builder = client.post(&endpoint).timeout(timeout).multipart(form);
         if let Some(secret) = resolve_secret(&self.cfg.api_key, &self.cfg.api_key_env) {
             builder = builder.bearer_auth(secret);
         }

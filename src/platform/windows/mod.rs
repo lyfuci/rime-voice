@@ -44,8 +44,9 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindow, KillTimer, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, TranslateMessage, MB_ICONERROR, MB_OK, MSG, WINDOW_EX_STYLE, WM_APP, WM_INPUT,
     WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -79,6 +80,11 @@ enum WorkerJob {
         general_cfg: GeneralConfig,
         expected_target: Option<inject::TargetWindowSnapshot>,
         diag_dir: Option<PathBuf>,
+    },
+    SaveBallPosition {
+        config_path: PathBuf,
+        x: i32,
+        y: i32,
     },
     Shutdown,
 }
@@ -341,6 +347,13 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     Ok(()) => post_wake(hwnd_raw, &worker_tx_ui, UiNotice::InjectSucceeded),
                     Err(err) => post_wake(hwnd_raw, &worker_tx_ui, UiNotice::InjectFailed(err)),
                 },
+                WorkerJob::SaveBallPosition { config_path, x, y } => {
+                    if let Ok(mut latest) = load_or_init(&config_path) {
+                        latest.ui.floating_ball_x = Some(x);
+                        latest.ui.floating_ball_y = Some(y);
+                        let _ = save_config(&config_path, &latest);
+                    }
+                }
                 WorkerJob::Shutdown => break,
             }
         }
@@ -573,6 +586,7 @@ impl DaemonController {
                 });
                 self.stopping_capture = false;
                 self.recording_started_at = Some(Instant::now());
+                self.pending_target = inject::capture_foreground_target();
                 self.audio_service
                     .start(self.cfg.audio.input_device.clone(), on_level, on_error);
                 unsafe {
@@ -584,7 +598,9 @@ impl DaemonController {
                     return;
                 }
                 self.stopping_capture = true;
-                self.pending_target = inject::capture_foreground_target();
+                if self.pending_target.is_none() {
+                    self.pending_target = inject::capture_foreground_target();
+                }
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), RECORDING_TICK_TIMER_ID);
                 }
@@ -690,13 +706,11 @@ impl DaemonController {
     }
 
     fn current_tray_state(&self) -> (TrayIconState, String) {
-        if self.paused {
-            return (
-                TrayIconState::Idle,
-                "rime-voice 已暂停监听（右键托盘恢复）".to_string(),
-            );
-        }
         match self.machine.phase() {
+            AppPhase::Idle if self.paused => (
+                TrayIconState::Idle,
+                "rime-voice 已暂停热键监听（右键托盘恢复）".to_string(),
+            ),
             AppPhase::Idle => (
                 TrayIconState::Idle,
                 format!(
@@ -816,10 +830,8 @@ impl DaemonController {
     }
 
     fn phase_label(&self) -> &'static str {
-        if self.paused {
-            return "已暂停";
-        }
         match self.machine.phase() {
+            AppPhase::Idle if self.paused => "已暂停",
             AppPhase::Idle => "就绪",
             AppPhase::Recording => "录音中",
             AppPhase::Transcribing => "识别中",
@@ -914,6 +926,21 @@ fn run_tray_menu_reentrancy_safe() {
         return;
     }
 
+    // Capture the user's active external window BEFORE TrackPopupMenu calls
+    // SetForegroundWindow(daemon_hwnd), so dismissing the menu or toggling an inline option
+    // restores focus back to the editor (preventing subsequent floating-ball clicks from
+    // injecting text into our hidden daemon window).
+    let prev_external_fg = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            None
+        } else {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            (pid != 0 && pid != std::process::id()).then_some(fg)
+        }
+    };
+
     // 1. Briefly borrow DAEMON only to snapshot menu inputs, then release the borrow
     //    BEFORE calling TrackPopupMenu (which runs a nested Win32 modal message loop).
     let snapshot = DAEMON.with(|slot| {
@@ -923,6 +950,7 @@ fn run_tray_menu_reentrancy_safe() {
                 .map(|c| (c.hwnd, c.cfg.clone(), c.paused, c.phase_label()))
         })
     });
+    let daemon_hwnd = snapshot.as_ref().map(|s| s.0);
     let autostart_on = autostart::is_enabled();
 
     let chosen = snapshot.and_then(|(hwnd, cfg, paused, phase_label)| {
@@ -949,6 +977,14 @@ fn run_tray_menu_reentrancy_safe() {
         match action {
             DeferredShellAction::OpenUrl(url) => tray::open_url_in_browser(&url),
             DeferredShellAction::OpenPath(path) => tray::open_path_in_shell(&path),
+        }
+    } else if !matches!(chosen, Some(TrayCommand::Exit)) {
+        if let (Some(prev), Some(dhwnd)) = (prev_external_fg, daemon_hwnd) {
+            unsafe {
+                if GetForegroundWindow() == dhwnd && IsWindow(Some(prev)).as_bool() {
+                    let _ = SetForegroundWindow(prev);
+                }
+            }
         }
     }
 }
@@ -1025,12 +1061,17 @@ unsafe extern "system" fn daemon_wnd_proc(
         WM_APP_BALL_MOVED => {
             let x = (wparam.0 as u32) as i32;
             let y = (lparam.0 as u32) as i32;
+            // Persist coordinates off the WH_KEYBOARD_LL UI thread so dragging never stalls
+            // keyboard hooks or resets TapDetector / hotwords.
             DAEMON.with(|slot| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     if let Some(ctrl) = guard.as_mut() {
-                        ctrl.mutate_and_save_config(|c| {
-                            c.ui.floating_ball_x = Some(x);
-                            c.ui.floating_ball_y = Some(y);
+                        ctrl.cfg.ui.floating_ball_x = Some(x);
+                        ctrl.cfg.ui.floating_ball_y = Some(y);
+                        let _ = ctrl.worker_tx.send(WorkerJob::SaveBallPosition {
+                            config_path: ctrl.config_path.clone(),
+                            x,
+                            y,
                         });
                     }
                 }

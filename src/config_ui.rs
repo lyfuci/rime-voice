@@ -5,7 +5,7 @@ use crate::audio_util::{AudioClip, TARGET_SAMPLE_RATE};
 use crate::config::{
     load_or_init, resolve_hotwords_path, resolve_model_dir, resolve_secret, save_config, AppConfig,
 };
-use crate::net::build_http_client;
+use crate::net::shared_http_client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
@@ -469,6 +469,11 @@ fn handle_save(
         return Err("安全限制：网页配置不允许把 hotwords_file 修改到配置目录之外".to_string());
     }
 
+    // Preserve floating-ball coordinates persisted via drag while the web wizard was open,
+    // since the web wizard has no coordinate inputs.
+    payload.config.ui.floating_ball_x = existing.ui.floating_ball_x;
+    payload.config.ui.floating_ball_y = existing.ui.floating_ball_y;
+
     // Clamp numeric bounds cleanly.
     payload.config.asr.local_sensevoice.num_threads =
         payload.config.asr.local_sensevoice.num_threads.clamp(1, 16);
@@ -528,17 +533,14 @@ fn handle_list_models(body: &[u8]) -> Result<Vec<String>, String> {
                 )
             })?;
             let first_url = GeminiAsr::build_models_url(base, None);
-            let client = build_http_client(
-                &first_url,
-                Some(Duration::from_secs(15)),
-                Some(Duration::from_secs(8)),
-            )?;
+            let client = shared_http_client(&first_url)?;
             let mut names: Vec<String> = Vec::new();
             let mut page_token: Option<String> = None;
             for _ in 0..5 {
                 let url = GeminiAsr::build_models_url(base, page_token.as_deref());
                 let resp = client
                     .get(&url)
+                    .timeout(Duration::from_secs(15))
                     .header("x-goog-api-key", &api_key)
                     .send()
                     .map_err(|e| format!("拉取 Gemini 模型列表失败: {e}"))?;
@@ -583,12 +585,8 @@ fn handle_list_models(body: &[u8]) -> Result<Vec<String>, String> {
         }
         "openai" | "openai_compatible" | "gpustack" => {
             let url = OpenAiCompatAsr::build_models_url(base);
-            let client = build_http_client(
-                &url,
-                Some(Duration::from_secs(15)),
-                Some(Duration::from_secs(8)),
-            )?;
-            let mut req = client.get(&url);
+            let client = shared_http_client(&url)?;
+            let mut req = client.get(&url).timeout(Duration::from_secs(15));
             if let Some(k) = secret {
                 req = req.bearer_auth(k);
             }
@@ -828,12 +826,19 @@ mod tests {
         assert_eq!(reject_resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
         // 6. Save Gemini config + hotwords -> persists and invokes hot-reload callback
+        // Simulate dragging the floating ball while the web wizard is open: saving the web
+        // wizard with stale coordinates must preserve the on-disk coordinates.
+        let mut dragged = load_or_init(&cfg_path).unwrap();
+        dragged.ui.floating_ball_x = Some(1500);
+        dragged.ui.floating_ball_y = Some(820);
+        save_config(&cfg_path, &dragged).unwrap();
+
         let mut updated: AppConfig = serde_json::from_value(state_resp["config"].clone()).unwrap();
         updated.asr.active_backend = BackendKind::Gemini;
         updated.asr.gemini.api_key = "AIza-test-only".into();
         updated.ui.show_floating_ball = true;
-        updated.ui.floating_ball_x = Some(1500);
-        updated.ui.floating_ball_y = Some(820);
+        updated.ui.floating_ball_x = None;
+        updated.ui.floating_ball_y = None;
 
         let save_resp: serde_json::Value = client
             .post(format!(
