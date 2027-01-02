@@ -276,6 +276,14 @@ fn run_doctor(config_path: &Path) -> Result<(), String> {
         }
     );
     println!(
+        "桌面悬浮球   : {}（可在设置向导或托盘菜单开启）",
+        if cfg.ui.show_floating_ball {
+            "开"
+        } else {
+            "关"
+        }
+    );
+    println!(
         "默认麦克风   : {}（共 {} 个输入设备）",
         default_mic.as_deref().unwrap_or("<未检测到>"),
         mics.len()

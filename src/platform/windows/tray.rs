@@ -28,6 +28,7 @@ const CMD_BACKEND_BASE: u32 = 100;
 const CMD_LANG_BASE: u32 = 200;
 const CMD_TOGGLE_POLISH: u32 = 301;
 const CMD_TOGGLE_HUD: u32 = 302;
+const CMD_TOGGLE_FLOATING_BALL: u32 = 306;
 const CMD_TOGGLE_SOUND: u32 = 303;
 const CMD_TOGGLE_AUTOSTART: u32 = 304;
 const CMD_TOGGLE_PAUSE: u32 = 305;
@@ -50,6 +51,7 @@ pub enum TrayCommand {
     SelectLanguage(Language),
     TogglePolish,
     ToggleHud,
+    ToggleFloatingBall,
     ToggleSound,
     ToggleAutostart,
     TogglePause,
@@ -284,6 +286,11 @@ pub fn show_context_menu_detached(
             cfg.polish.enabled,
         );
         add_toggle(CMD_TOGGLE_HUD, "显示浮动状态条", cfg.ui.show_hud);
+        add_toggle(
+            CMD_TOGGLE_FLOATING_BALL,
+            "显示桌面悬浮球（点击录音）",
+            cfg.ui.show_floating_ball,
+        );
         add_toggle(CMD_TOGGLE_SOUND, "提示音", cfg.ui.play_sound);
         add_toggle(CMD_TOGGLE_AUTOSTART, "开机自动启动", autostart_on);
 
@@ -350,6 +357,7 @@ pub fn show_context_menu_detached(
             ),
             CMD_TOGGLE_POLISH => Some(TrayCommand::TogglePolish),
             CMD_TOGGLE_HUD => Some(TrayCommand::ToggleHud),
+            CMD_TOGGLE_FLOATING_BALL => Some(TrayCommand::ToggleFloatingBall),
             CMD_TOGGLE_SOUND => Some(TrayCommand::ToggleSound),
             CMD_TOGGLE_AUTOSTART => Some(TrayCommand::ToggleAutostart),
             CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),

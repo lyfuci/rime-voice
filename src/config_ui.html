@@ -259,6 +259,7 @@
     </div>
     <div class="checks">
       <label class="check"><input type="checkbox" id="ui_show_hud"> 显示浮动状态条</label>
+      <label class="check"><input type="checkbox" id="ui_show_floating_ball"> 显示桌面悬浮球（左键点击开关录音 / 拖动移动 / 右键取消或菜单）</label>
       <label class="check"><input type="checkbox" id="ui_play_sound"> 播放提示音</label>
       <label class="check"><input type="checkbox" id="hotkey_cancel_esc"> 录音中按 Esc 取消</label>
       <label class="check"><input type="checkbox" id="hotkey_ignore_remote"> 忽略远程/虚拟键盘输入（防止远控时双机同时触发）</label>
@@ -583,6 +584,7 @@ function collectConfig() {
   cfg.general.abort_on_focus_change = checked("general_abort_focus");
   cfg.audio.input_device = val("audio_input_device").trim();
   cfg.ui.show_hud = checked("ui_show_hud");
+  cfg.ui.show_floating_ball = checked("ui_show_floating_ball");
   cfg.ui.play_sound = checked("ui_play_sound");
 
   cfg.polish.enabled = checked("polish_enabled");
@@ -638,6 +640,7 @@ async function loadState() {
   setChecked("general_abort_focus", CURRENT_CFG.general.abort_on_focus_change === true);
   setVal("audio_input_device", CURRENT_CFG.audio.input_device);
   setChecked("ui_show_hud", CURRENT_CFG.ui.show_hud);
+  setChecked("ui_show_floating_ball", CURRENT_CFG.ui.show_floating_ball === true);
   setChecked("ui_play_sound", CURRENT_CFG.ui.play_sound);
 
   setChecked("polish_enabled", CURRENT_CFG.polish.enabled);
