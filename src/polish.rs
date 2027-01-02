@@ -1,6 +1,6 @@
 use crate::asr::gemini::{extract_candidate_text, GeminiAsr, GeminiResponse};
 use crate::config::{resolve_secret, Language, PolishConfig, PolishProvider};
-use crate::net::build_http_client;
+use crate::net::shared_http_client;
 use crate::postprocess::strip_thinking_blocks;
 use serde::Deserialize;
 use serde_json::json;
@@ -73,7 +73,7 @@ fn polish_openai(
     timeout: Duration,
 ) -> Result<String, String> {
     let url = build_openai_chat_url(&cfg.base_url);
-    let client = build_http_client(&url, Some(timeout), Some(Duration::from_secs(5)))?;
+    let client = shared_http_client(&url)?;
     let payload = json!({
         "model": cfg.model.trim(),
         "temperature": 0.1,
@@ -83,7 +83,7 @@ fn polish_openai(
         ]
     });
 
-    let mut req = client.post(&url).json(&payload);
+    let mut req = client.post(&url).timeout(timeout).json(&payload);
     if let Some(secret) = resolve_secret(&cfg.api_key, &cfg.api_key_env) {
         req = req.bearer_auth(secret);
     }
@@ -117,7 +117,7 @@ fn polish_gemini(
     let api_key = resolve_secret(&cfg.api_key, &cfg.api_key_env)
         .ok_or_else(|| format!("Gemini 润色未配置 API Key（{}）", cfg.api_key_env))?;
     let url = GeminiAsr::build_endpoint_url(&cfg.base_url, &cfg.model);
-    let client = build_http_client(&url, Some(timeout), Some(Duration::from_secs(5)))?;
+    let client = shared_http_client(&url)?;
     let payload = json!({
         "system_instruction": {
             "parts": [{ "text": sys_prompt }]
@@ -131,6 +131,7 @@ fn polish_gemini(
 
     let resp = client
         .post(&url)
+        .timeout(timeout)
         .header("x-goog-api-key", api_key)
         .json(&payload)
         .send()

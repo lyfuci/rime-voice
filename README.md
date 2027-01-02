@@ -136,7 +136,7 @@ Rime
 $dir = Join-Path $env:LOCALAPPDATA "Programs\rime-voice"
 $script = Join-Path $env:TEMP "install-rime-voice.ps1"
 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/lyfuci/rime-voice/main/scripts/install.ps1" -OutFile $script -UseBasicParsing
-# 如需跳过本地模型下载加 -SkipModel；如需立即启动加 -Start；如需开机自启加 -AutoStart
+# 安装脚本默认自动启动托盘；如需跳过本地模型下载加 -SkipModel；如需暂不启动加 -NoStart；如需开机自启加 -AutoStart
 powershell -ExecutionPolicy Bypass -File $script -InstallDir $dir
 Remove-Item -Force $script -ErrorAction SilentlyContinue
 ```

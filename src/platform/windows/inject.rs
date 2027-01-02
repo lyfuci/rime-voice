@@ -101,7 +101,8 @@ thread_local! {
 }
 
 static CLIPBOARD_CLASS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
-static RICH_CLIPBOARD_FORMATS: OnceLock<Vec<u32>> = OnceLock::new();
+static BINARY_CLIPBOARD_FORMATS: OnceLock<Vec<u32>> = OnceLock::new();
+static RICH_TEXT_CLIPBOARD_FORMATS: OnceLock<Vec<u32>> = OnceLock::new();
 static SELF_ELEVATED: OnceLock<Option<bool>> = OnceLock::new();
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -271,6 +272,7 @@ impl Drop for TempOwnerWindow {
 
 enum ClipboardSnapshot {
     Empty,
+    Unavailable,
     Text(String),
     NonText,
 }
@@ -424,10 +426,29 @@ pub fn inject_text(
     let fg = inspect_foreground_window();
     let exe_label = fg.exe_basename.as_deref().unwrap_or("unknown");
 
+    // Never inject keystrokes into our own hidden controller window or a missing foreground window.
+    if fg.pid == 0 || fg.pid == std::process::id() {
+        let err = "当前没有可输入的前台窗口，已取消上屏".to_string();
+        append_inject_diag(
+            diag_dir,
+            "aborted_no_target",
+            text.encode_utf16().count(),
+            exe_label,
+            false,
+            fg.access_denied,
+            &ClipboardDiag::default(),
+            started.elapsed().as_millis(),
+            Err("no_target_window"),
+        );
+        return Err(err);
+    }
+
     if cfg.abort_on_focus_change {
         if let Some(exp) = expected_target {
-            if fg.pid != 0 && exp.pid != 0 && fg.pid != exp.pid {
-                let err = "识别期间焦点已切换到其他软件，已取消上屏以防输错窗口".to_string();
+            let pid_changed = exp.pid != 0 && fg.pid != exp.pid;
+            let hwnd_changed = fg.hwnd != 0 && exp.hwnd != 0 && fg.hwnd != exp.hwnd;
+            if pid_changed || hwnd_changed {
+                let err = "识别期间焦点已切换到其他窗口，已取消上屏以防输错位置".to_string();
                 append_inject_diag(
                     diag_dir,
                     "aborted_focus",
@@ -524,7 +545,6 @@ pub fn inject_text(
         result.as_ref().map(|_| ()).map_err(|_| "inject_err"),
     );
 
-    let _ = fg.hwnd;
     result
 }
 
@@ -596,29 +616,35 @@ fn inject_via_send_input(utf16: &[u16]) -> Result<(), String> {
     Ok(())
 }
 
-fn registered_rich_formats() -> &'static [u32] {
-    RICH_CLIPBOARD_FORMATS.get_or_init(|| {
-        [
-            "HTML Format",
-            "Rich Text Format",
-            "PNG",
-            "image/png",
-            "Preferred DropEffect",
-        ]
-        .iter()
-        .filter_map(|name| {
-            let wide = to_wide(name);
-            let fmt = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
-            (fmt != 0).then_some(fmt)
-        })
-        .collect()
+fn registered_binary_formats() -> &'static [u32] {
+    BINARY_CLIPBOARD_FORMATS.get_or_init(|| {
+        ["PNG", "image/png", "Preferred DropEffect"]
+            .iter()
+            .filter_map(|name| {
+                let wide = to_wide(name);
+                let fmt = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
+                (fmt != 0).then_some(fmt)
+            })
+            .collect()
     })
 }
 
-/// Returns `true` when the clipboard holds binary/file/image formats OR mixed rich text
-/// (e.g. `CF_UNICODETEXT` alongside `HTML Format` / `Rich Text Format` / `CF_DIB` / `CF_HDROP`)
-/// that would be degraded by a plain-text backup/restore cycle.
-fn has_non_text_clipboard_data() -> bool {
+fn registered_rich_text_formats() -> &'static [u32] {
+    RICH_TEXT_CLIPBOARD_FORMATS.get_or_init(|| {
+        ["HTML Format", "Rich Text Format"]
+            .iter()
+            .filter_map(|name| {
+                let wide = to_wide(name);
+                let fmt = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
+                (fmt != 0).then_some(fmt)
+            })
+            .collect()
+    })
+}
+
+/// Returns `true` when the clipboard holds true non-text binary/file/image data
+/// (`CF_HDROP`, `CF_DIB`, `PNG`, etc.) or lacks `CF_UNICODETEXT` altogether.
+fn has_binary_clipboard_data() -> bool {
     unsafe {
         let formats = CountClipboardFormats();
         if formats == 0 {
@@ -627,20 +653,34 @@ fn has_non_text_clipboard_data() -> bool {
         if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
             return true;
         }
-        let standard_rich = [
+        let standard_binary = [
             CF_HDROP.0 as u32,
             CF_DIB.0 as u32,
             CF_DIBV5.0 as u32,
             CF_BITMAP.0 as u32,
             CF_ENHMETAFILE.0 as u32,
         ];
-        if standard_rich
+        if standard_binary
             .iter()
             .any(|&fmt| IsClipboardFormatAvailable(fmt).is_ok())
         {
             return true;
         }
-        registered_rich_formats()
+        registered_binary_formats()
+            .iter()
+            .any(|&fmt| IsClipboardFormatAvailable(fmt).is_ok())
+    }
+}
+
+/// Returns `true` when the clipboard holds binary/file/image formats OR mixed rich text
+/// (e.g. `CF_UNICODETEXT` alongside `HTML Format` / `Rich Text Format`) so `auto` mode
+/// prefers direct `SendInput` for local apps and preserves formatting completely untouched.
+fn has_non_text_clipboard_data() -> bool {
+    if has_binary_clipboard_data() {
+        return true;
+    }
+    unsafe {
+        registered_rich_text_formats()
             .iter()
             .any(|&fmt| IsClipboardFormatAvailable(fmt).is_ok())
     }
@@ -839,6 +879,9 @@ where
         ClipboardSnapshot::NonText => {
             diag.restore_outcome = "skipped_non_text";
         }
+        ClipboardSnapshot::Unavailable => {
+            diag.restore_outcome = "skipped_snapshot_failed";
+        }
         ClipboardSnapshot::Empty => {
             diag.restore_outcome = if restore_clipboard {
                 "skipped_empty"
@@ -893,10 +936,13 @@ fn open_clipboard_with_retry(owner: HWND) -> Result<ClipboardGuard, String> {
 
 fn snapshot_clipboard_text(owner: HWND) -> ClipboardSnapshot {
     let Ok(_guard) = open_clipboard_with_retry(owner) else {
-        return ClipboardSnapshot::Empty;
+        return ClipboardSnapshot::Unavailable;
     };
     unsafe {
-        if has_non_text_clipboard_data() {
+        // Only treat true binary/image/file formats as non-restorable; mixed rich text copied
+        // from browsers / VS Code / Office (`CF_UNICODETEXT` + `HTML Format`/`RTF`) still backs
+        // up and restores its plain text when ClipboardPaste is required (e.g. remote desktop).
+        if has_binary_clipboard_data() {
             return ClipboardSnapshot::NonText;
         }
         if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
@@ -1273,6 +1319,29 @@ mod tests {
             }
         }
         assert!(has_non_text_clipboard_data());
+        assert!(!has_binary_clipboard_data());
+
+        // When ClipboardPaste is forced (e.g. remote desktop or multiline polish), plain text
+        // from mixed HTML+text clipboard MUST be restored rather than permanently wiped.
+        let mut diag = ClipboardDiag::default();
+        let res = inject_via_clipboard_impl(
+            "DICTATED_T4",
+            true,
+            true,
+            false,
+            20,
+            80,
+            &mut diag,
+            || Ok(()),
+            None,
+            None,
+        );
+        assert!(res.is_ok());
+        assert_eq!(diag.restore_outcome, "restored");
+        assert_eq!(
+            read_system_clipboard_text().as_deref(),
+            Some("rich text sample")
+        );
 
         if let Some(orig) = saved {
             write_external_text(&orig);

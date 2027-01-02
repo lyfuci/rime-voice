@@ -139,10 +139,12 @@ impl TapDetector {
                 }
                 (_, KeyEdge::Up) => {
                     self.state = DetectorState::Idle;
+                    // Never swallow an orphan KeyUp whose KeyDown was not consumed (e.g., virtual
+                    // keyboard or paused KeyDown), otherwise the OS receives an unbalanced KeyDown.
                     TapOutcome {
                         action: None,
                         need_menu_mask: false,
-                        consume_key: true,
+                        consume_key: false,
                     }
                 }
             };
@@ -396,6 +398,16 @@ mod tests {
         );
         assert!(up.consume_key);
         assert_eq!(up.action, Some(HotkeyAction::ToggleRecording));
+
+        // An orphan KeyUp while Idle (when KeyDown was passed through) must NOT be consumed.
+        let orphan_up = det.on_key(
+            LogicalKey::Target,
+            KeyEdge::Up,
+            false,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(!orphan_up.consume_key);
+        assert_eq!(orphan_up.action, None);
     }
 
     #[test]

@@ -1,6 +1,10 @@
 use reqwest::blocking::Client;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static LOOPBACK_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+static REMOTE_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
 /// Returns true if `url` targets a loopback address (`localhost`, `127.x.x.x`, `::1`, `[::1]`).
 /// Loopback services (such as local GPUStack) MUST bypass system/env HTTP proxies so
@@ -22,9 +26,36 @@ pub fn is_loopback_url(url: &str) -> bool {
     false
 }
 
-/// Builds a blocking HTTP client that:
-/// - Automatically bypasses proxies for loopback URLs (`127.0.0.1`, `localhost`, `::1`);
-/// - Uses Windows System Proxy + standard env proxies (`HTTP_PROXY`/`HTTPS_PROXY`) for remote URLs.
+/// Returns a pooled, Keep-Alive `reqwest::blocking::Client` (separate pools for loopback vs
+/// remote endpoints so local GPUStack bypasses system proxies while cloud endpoints reuse TCP/TLS
+/// sessions across consecutive dictations and LLM polish calls).
+/// Callers should apply per-request timeouts via `RequestBuilder::timeout(...)`.
+pub fn shared_http_client(target_url: &str) -> Result<&'static Client, String> {
+    let slot = if is_loopback_url(target_url) {
+        &LOOPBACK_CLIENT
+    } else {
+        &REMOTE_CLIENT
+    };
+    let res = slot.get_or_init(|| {
+        let mut builder = Client::builder()
+            .user_agent(concat!("rime-voice/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90));
+        if is_loopback_url(target_url) {
+            builder = builder.no_proxy();
+        }
+        builder
+            .build()
+            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+    });
+    match res {
+        Ok(client) => Ok(client),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// Builds a one-shot blocking HTTP client with explicit timeout/connect-timeout (e.g. for
+/// large streaming downloads where a custom connect timeout is needed).
 pub fn build_http_client(
     target_url: &str,
     timeout: Option<Duration>,

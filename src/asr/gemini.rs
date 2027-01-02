@@ -1,6 +1,6 @@
 use crate::asr::{AsrBackend, AsrRequest, AsrResult};
 use crate::config::{resolve_secret, GeminiConfig, Language};
-use crate::net::build_http_client;
+use crate::net::shared_http_client;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -146,11 +146,12 @@ impl AsrBackend for GeminiAsr {
         });
 
         let timeout = Duration::from_secs(self.cfg.timeout_sec.clamp(5, 180));
-        let client = build_http_client(&endpoint, Some(timeout), Some(Duration::from_secs(10)))?;
+        let client = shared_http_client(&endpoint)?;
 
         let started = Instant::now();
         let resp = client
             .post(&endpoint)
+            .timeout(timeout)
             .header("x-goog-api-key", api_key)
             .json(&payload)
             .send()
